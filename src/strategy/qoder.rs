@@ -1,0 +1,289 @@
+use serde_json::Value;
+
+use super::{poll_until, CheckinContext, CheckinStrategy};
+use crate::model::{AppSpec, CheckinOutcome, PointsUnit};
+
+const WORLD_NAME: &str = "agent_checkin";
+const READY_EXPR: &str = "typeof window.qoderDesktop?.getCampaignStatus === 'function'";
+const STATUS_JS: &str = include_str!("../js/qoder_status.js");
+const OPEN_TEMPLATE: &str = include_str!("../js/qoder_open.js");
+const CLICK_JS: &str = include_str!("../js/qoder_click.js");
+const CLOSE_JS: &str = include_str!("../js/qoder_close.js");
+const READ_TEXT_JS: &str = include_str!("../js/qoder_read_text.js");
+
+pub struct QoderStrategy;
+
+pub fn strategy() -> Box<dyn CheckinStrategy> {
+    Box::new(QoderStrategy)
+}
+
+pub fn qoder_cn_spec() -> AppSpec {
+    AppSpec {
+        key: "qoder_cn".into(),
+        name: "Qoder CN".into(),
+        app_path: "/Applications/Qoder CN.app".into(),
+        binary_path: "/Applications/Qoder CN.app/Contents/MacOS/Electron".into(),
+        port: 19224,
+        url_keywords: vec!["qoder-cn-app://renderer".into(), "qoder".into()],
+    }
+}
+
+pub fn qoder_intl_spec() -> AppSpec {
+    AppSpec {
+        key: "qoder_intl".into(),
+        name: "Qoder".into(),
+        app_path: "/Applications/Qoder.app".into(),
+        binary_path: "/Applications/Qoder.app/Contents/MacOS/Electron".into(),
+        port: 19225,
+        url_keywords: vec!["qoder-app://renderer".into(), "qoder".into()],
+    }
+}
+
+fn is_external_frame(url: &str) -> bool {
+    !url.is_empty() && !url.starts_with("qoder") && !url.starts_with("devtools")
+}
+
+fn parse_points(text: &str) -> Option<i64> {
+    text.split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .find_map(|s| s.parse::<i64>().ok())
+}
+
+impl CheckinStrategy for QoderStrategy {
+    fn checkin(&self, ctx: &mut CheckinContext) -> CheckinOutcome {
+        let interval = ctx.timeouts.poll_interval();
+
+        let ready_deadline = ctx.sub_deadline(ctx.timeouts.bridge_timeout());
+        let _ = poll_until(ready_deadline, interval, || {
+            matches!(ctx.client.evaluate(READY_EXPR), Ok(Some(v)) if v.as_bool() == Some(true))
+        });
+
+        // 轮询活动状态接口直到返回对象/null，替代原先固定 2s sleep。
+        let status_deadline = ctx.sub_deadline(ctx.timeouts.settle_timeout());
+        let mut last_status: Option<Value> = None;
+        let _ = poll_until(status_deadline, interval, || {
+            match ctx.client.evaluate(STATUS_JS) {
+                Ok(Some(v)) => {
+                    let done = v.is_object();
+                    last_status = Some(v);
+                    done
+                }
+                _ => false,
+            }
+        });
+        let Some(camp) = last_status else {
+            return CheckinOutcome::failed("获取活动状态失败");
+        };
+
+        let url = camp
+            .get("campaignPopupUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let has_claimable = camp
+            .get("hasClaimableCampaign")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let arg = serde_json::json!({
+            "campaignUrl": url,
+            "language": "zh-CN",
+            "theme": "light",
+            "source": "usage_panel",
+            "reopened": false,
+        });
+        let open_js = OPEN_TEMPLATE.replace("__ARGS__", &arg.to_string());
+        match ctx.client.evaluate(&open_js) {
+            Ok(Some(v)) => {
+                if let Some(s) = v.as_str() {
+                    if s.starts_with("ERR:") {
+                        return CheckinOutcome::failed(s);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => crate::log::debug("qoder", &format!("openCampaignSurface 无返回: {e}")),
+        }
+
+        // 轮询等待活动 iframe 出现，替代固定 3s sleep。
+        let frames_deadline = ctx.sub_deadline(ctx.timeouts.settle_timeout());
+        let mut frames: Vec<(String, String)> = Vec::new();
+        let _ = poll_until(frames_deadline, interval, || {
+            frames = ctx.client.frame_urls().unwrap_or_default();
+            frames.iter().any(|(_, u)| is_external_frame(u))
+        });
+
+        let mut claimed = false;
+        let mut iframe_text = String::new();
+        for (frame_id, frame_url) in frames {
+            if !is_external_frame(&frame_url) {
+                continue;
+            }
+            let Ok(Some(cid)) = ctx.client.isolated_context(&frame_id, WORLD_NAME) else {
+                continue;
+            };
+            match ctx.client.evaluate_in(CLICK_JS, Some(cid)) {
+                Ok(Some(v)) if v.as_str() == Some("clicked") => {
+                    claimed = true;
+                }
+                _ => {}
+            }
+
+            // 点击后轮询读取 iframe 文本（含“已领取”/积分），替代固定 2s sleep。
+            let text_deadline = ctx.sub_deadline(ctx.timeouts.settle_timeout());
+            let mut last_text: Option<String> = None;
+            let _ = poll_until(text_deadline, interval, || {
+                match ctx.client.evaluate_in(READ_TEXT_JS, Some(cid)) {
+                    Ok(Some(v)) => {
+                        if let Some(t) = v.as_str() {
+                            let clipped: String = t.chars().take(500).collect();
+                            let non_empty = !clipped.is_empty();
+                            last_text = Some(clipped);
+                            return non_empty;
+                        }
+                        false
+                    }
+                    _ => false,
+                }
+            });
+            if let Some(t) = last_text {
+                iframe_text = t;
+            }
+        }
+
+        let _ = ctx.client.evaluate(CLOSE_JS);
+
+        let already = !claimed && (iframe_text.contains("已领取") || !has_claimable);
+        if claimed || already {
+            if already {
+                CheckinOutcome::already_with_note("无可领活动")
+            } else {
+                let pts = parse_points(&iframe_text).unwrap_or(100);
+                CheckinOutcome::claimed(pts, PointsUnit::Credits)
+            }
+        } else if !url.is_empty() {
+            CheckinOutcome::failed("未找到可领取按钮")
+        } else {
+            CheckinOutcome::failed("当前账号未开启签到活动")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use crate::present;
+    use crate::strategy::{fast_timeouts, MockCdpClient};
+    use serde_json::json;
+
+    fn run_qoder(status: Value, click: &'static str, text: &'static str) -> CheckinOutcome {
+        let mut client = MockCdpClient::new(move |expr, ctx_id| {
+            if expr == READY_EXPR {
+                return Ok(Some(json!(true)));
+            }
+            if expr == STATUS_JS {
+                return Ok(Some(status.clone()));
+            }
+            if expr.contains("openCampaignSurface") {
+                return Ok(Some(Value::Null));
+            }
+            if expr == CLOSE_JS {
+                return Ok(None);
+            }
+            if expr == CLICK_JS {
+                return Ok(Some(json!(click)));
+            }
+            if expr == READ_TEXT_JS && ctx_id.is_some() {
+                return Ok(Some(json!(text)));
+            }
+            Ok(Some(Value::Null))
+        });
+        client.frames = vec![
+            ("root".into(), "qoder-cn-app://renderer".into()),
+            ("child".into(), "https://activity.example.com/checkin".into()),
+        ];
+        let timeouts = fast_timeouts();
+        let mut ctx = CheckinContext {
+            client: &mut client,
+            timeouts: &timeouts,
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+        };
+        QoderStrategy.checkin(&mut ctx)
+    }
+
+    #[test]
+    fn claimed_message() {
+        let outcome = run_qoder(
+            json!({"campaignPopupUrl": "https://x", "hasClaimableCampaign": true}),
+            "clicked",
+            "签到成功 100 积分",
+        );
+        assert_eq!(present::render(&outcome), "签到成功 +100 Credits");
+    }
+
+    #[test]
+    fn already_claimed_without_claimable() {
+        let outcome = run_qoder(
+            json!({"campaignPopupUrl": "https://x", "hasClaimableCampaign": false}),
+            "none",
+            "",
+        );
+        assert_eq!(present::render(&outcome), "今日已签（无可领活动）");
+    }
+
+    #[test]
+    fn already_text_contains_claimed() {
+        let outcome = run_qoder(
+            json!({"campaignPopupUrl": "https://x", "hasClaimableCampaign": true}),
+            "none",
+            "今日已领取 100 积分",
+        );
+        assert_eq!(present::render(&outcome), "今日已签（无可领活动）");
+    }
+
+    #[test]
+    fn button_missing() {
+        let outcome = run_qoder(
+            json!({"campaignPopupUrl": "https://x", "hasClaimableCampaign": true}),
+            "none",
+            "活动进行中",
+        );
+        assert_eq!(present::render(&outcome), "未找到可领取按钮");
+    }
+
+    #[test]
+    fn no_campaign_activity() {
+        let outcome = run_qoder(
+            json!({"campaignPopupUrl": "", "hasClaimableCampaign": true}),
+            "none",
+            "",
+        );
+        assert_eq!(present::render(&outcome), "当前账号未开启签到活动");
+    }
+
+    #[test]
+    fn null_status_is_treated_as_nothing_claimable() {
+        let outcome = run_qoder(Value::Null, "none", "");
+        assert_eq!(present::render(&outcome), "今日已签（无可领活动）");
+    }
+
+    #[test]
+    fn status_failure() {
+        let mut client = MockCdpClient::new(|expr, _| {
+            if expr == READY_EXPR {
+                Ok(Some(json!(true)))
+            } else {
+                Err(crate::cdp::CdpError::NoValue)
+            }
+        });
+        let timeouts = fast_timeouts();
+        let mut ctx = CheckinContext {
+            client: &mut client,
+            timeouts: &timeouts,
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let outcome = QoderStrategy.checkin(&mut ctx);
+        assert_eq!(present::render(&outcome), "获取活动状态失败");
+    }
+}
