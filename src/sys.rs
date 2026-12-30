@@ -14,6 +14,19 @@ pub trait SystemOps: Send + Sync {
     fn notify(&self, title: &str, message: &str);
     fn port_in_use(&self, port: u16) -> bool;
     fn free_port(&self) -> Option<u16>;
+
+    /// 退出已运行但未开 CDP 端口的客户端：先发送 SIGTERM，超时后再强制结束。
+    /// 返回进程是否已全部退出；默认实现不支持，返回 `false`。
+    fn quit_running(&self, binary_path: &str) -> bool {
+        let _ = binary_path;
+        false
+    }
+
+    /// 以正常方式（不启用 CDP）重新打开客户端，用于恢复用户原先已打开的客户端。
+    fn open_app(&self, app_path: &str) -> Result<(), String> {
+        let _ = app_path;
+        Ok(())
+    }
 }
 
 pub struct RealSystemOps;
@@ -89,6 +102,75 @@ impl SystemOps for RealSystemOps {
     fn free_port(&self) -> Option<u16> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
         listener.local_addr().ok().map(|a| a.port())
+    }
+
+    /// 退出已运行的客户端：按可执行文件路径定位主进程与子进程，先 SIGTERM 并等待退出，
+    /// 超时后对残留进程 SIGKILL，最后确认进程是否已全部消失。
+    fn quit_running(&self, binary_path: &str) -> bool {
+        let pids = pids_matching(binary_path);
+        if pids.is_empty() {
+            return true;
+        }
+        for pid in &pids {
+            let _ = Command::new("kill").args(["-TERM", pid]).status();
+        }
+        if wait_until_stopped(binary_path, Duration::from_secs(6)) {
+            return true;
+        }
+        crate::log::warn(
+            "sys",
+            &format!("客户端未在 6 秒内退出，强制结束残留进程: {binary_path}"),
+        );
+        for pid in pids_matching(binary_path) {
+            let _ = Command::new("kill").args(["-KILL", &pid]).status();
+        }
+        wait_until_stopped(binary_path, Duration::from_secs(2))
+    }
+
+    /// 以正常方式重新打开客户端（不带调试端口），尽量不抢占前台焦点。
+    fn open_app(&self, app_path: &str) -> Result<(), String> {
+        let status = Command::new("open")
+            .args(["-g", app_path])
+            .status()
+            .map_err(|e| format!("执行 open 失败: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("open 退出码异常: {status}"))
+        }
+    }
+}
+
+/// 找出命令行以 `binary_path` 开头的进程 PID（客户端主进程及其同可执行文件的子进程）。
+fn pids_matching(binary_path: &str) -> Vec<String> {
+    let out = match Command::new("ps").args(["-axo", "pid=,command="]).output() {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim_start();
+            let (pid, command) = line.split_once(char::is_whitespace)?;
+            if command.trim_start().starts_with(binary_path) {
+                Some(pid.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn wait_until_stopped(binary_path: &str, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !RealSystemOps.is_running(binary_path) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 

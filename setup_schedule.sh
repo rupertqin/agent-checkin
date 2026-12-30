@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 安装/卸载每日 00:05 自动签到的 launchd 任务
+# 安装/卸载每日 10:00 自动签到的 launchd 任务（客户端通常 10:00 后才开放当日打卡）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -37,9 +37,9 @@ cat > "$PLIST" <<EOF
     <key>StartCalendarInterval</key>
     <dict>
         <key>Hour</key>
-        <integer>0</integer>
+        <integer>10</integer>
         <key>Minute</key>
-        <integer>5</integer>
+        <integer>0</integer>
     </dict>
     <key>RunAtLoad</key>
     <false/>
@@ -53,5 +53,5 @@ EOF
 
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
-echo "[agent-checkin] 已安装定时任务: $LABEL (每日 00:05)"
+echo "[agent-checkin] 已安装定时任务: $LABEL (每日 10:00)"
 echo "[agent-checkin] 卸载: $0 uninstall"

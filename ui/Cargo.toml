@@ -1,0 +1,32 @@
+[package]
+name = "agent-checkin-ui"
+version = "0.1.0"
+edition = "2021"
+description = "agent-checkin 的 CPUI 桌面操作界面（独立子项目）"
+publish = false
+
+# 独立工作区：与主项目各自维护 Cargo.lock / target，可单独构建、测试与运行。
+[workspace]
+
+[[bin]]
+name = "agent-checkin-ui"
+path = "src/main.rs"
+
+[dependencies]
+agent-checkin = { path = ".." }
+cpui = "0.4.3"
+
+# macOS 系统菜单栏（NSApplication.mainMenu）与右侧状态项（NSStatusItem）：CPUI 0.4.3 未封装
+# 原生菜单，复用 CPUI 已引入的 objc2 直接调用 AppKit。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+# CPUI 官方建议：调试构建下优化依赖，避免动画卡顿。
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true
+codegen-units = 1

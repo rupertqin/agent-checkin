@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" role="img" aria-label="agent-checkin 状态栏图标（未完成）">
+  <title>agent-checkin 状态栏图标 · 待签到 / 未全部完成</title>
+  <desc>与 App 图标同构的圆环 + 对勾 + 四角星，纯单色模板图（18pt 渲染）。</desc>
+  <!-- 右侧上方留缺口的圆环 -->
+  <path d="M 19.8 9.47 A 8.2 8.2 0 1 1 14.53 4.2" stroke="#000000" stroke-width="2.1" stroke-linecap="round"/>
+  <!-- 对勾 -->
+  <path d="M 8.5 12.2 L 11.1 14.8 L 15.6 9.7" stroke="#000000" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 缺口处的四角星 -->
+  <path d="M 17.8 3.6 L 18.55 5.45 L 20.4 6.2 L 18.55 6.95 L 17.8 8.8 L 17.05 6.95 L 15.2 6.2 L 17.05 5.45 Z" fill="#000000"/>
+</svg>

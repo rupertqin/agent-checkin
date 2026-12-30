@@ -18,6 +18,8 @@ pub struct CheckinContext<'a> {
     pub client: &'a mut dyn CdpClient,
     pub timeouts: &'a Timeouts,
     pub deadline: Instant,
+    /// 当前本地时刻（分钟数，0..1440），供策略区分「未到开放时间」与「今日已签」。
+    pub now_minutes: u32,
 }
 
 impl<'a> CheckinContext<'a> {

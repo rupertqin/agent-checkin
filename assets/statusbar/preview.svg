@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="300" viewBox="0 0 720 300" role="img" aria-label="状态栏图标在浅色与深色菜单栏下的效果">
+  <title>agent-checkin 状态栏图标（模板图，随菜单栏深浅色自动着色）</title>
+  <defs>
+    <!-- 24 单位图标，按 64px 展示 -->
+    <g id="icon-idle">
+      <path d="M 19.8 9.47 A 8.2 8.2 0 1 1 14.53 4.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"/>
+      <path d="M 8.5 12.2 L 11.1 14.8 L 15.6 9.7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 17.8 3.6 L 18.55 5.45 L 20.4 6.2 L 18.55 6.95 L 17.8 8.8 L 17.05 6.95 L 15.2 6.2 L 17.05 5.45 Z" fill="currentColor"/>
+    </g>
+    <mask id="done-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">
+      <rect x="0" y="0" width="24" height="24" fill="#FFFFFF"/>
+      <path d="M 7.9 12.3 L 10.7 15.1 L 16.1 9.4" fill="none" stroke="#000000" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+    <g id="icon-done">
+      <circle cx="12" cy="12" r="8.8" fill="currentColor" mask="url(#done-cut)"/>
+    </g>
+    <g id="icon-running">
+      <path d="M 19.8 9.47 A 8.2 8.2 0 1 1 14.53 4.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-dasharray="10.6 4.0"/>
+      <circle cx="12" cy="12" r="2.5" fill="currentColor"/>
+      <path d="M 17.8 3.6 L 18.55 5.45 L 20.4 6.2 L 18.55 6.95 L 17.8 8.8 L 17.05 6.95 L 15.2 6.2 L 17.05 5.45 Z" fill="currentColor"/>
+    </g>
+  </defs>
+
+  <!-- 浅色菜单栏 -->
+  <rect x="24" y="24" width="324" height="252" rx="24" fill="#F3F4F6"/>
+  <text x="52" y="62" font-family="-apple-system, 'PingFang SC', 'Helvetica Neue', sans-serif" font-size="15" font-weight="600" fill="#6B7280">浅色菜单栏</text>
+  <g color="#111827" font-family="-apple-system, 'PingFang SC', 'Helvetica Neue', sans-serif" font-size="14" fill="#374151" text-anchor="middle">
+    <use href="#icon-idle" transform="translate(57 96) scale(2.6667)"/>
+    <use href="#icon-done" transform="translate(154 96) scale(2.6667)"/>
+    <use href="#icon-running" transform="translate(251 96) scale(2.6667)"/>
+    <text x="89" y="214">待签到</text>
+    <text x="186" y="214">今日已完成</text>
+    <text x="283" y="214">进行中</text>
+  </g>
+
+  <!-- 深色菜单栏 -->
+  <rect x="372" y="24" width="324" height="252" rx="24" fill="#111827"/>
+  <text x="400" y="62" font-family="-apple-system, 'PingFang SC', 'Helvetica Neue', sans-serif" font-size="15" font-weight="600" fill="#9CA3AF">深色菜单栏</text>
+  <g color="#FFFFFF" font-family="-apple-system, 'PingFang SC', 'Helvetica Neue', sans-serif" font-size="14" fill="#D1D5DB" text-anchor="middle">
+    <use href="#icon-idle" transform="translate(405 96) scale(2.6667)"/>
+    <use href="#icon-done" transform="translate(502 96) scale(2.6667)"/>
+    <use href="#icon-running" transform="translate(599 96) scale(2.6667)"/>
+    <text x="437" y="214">待签到</text>
+    <text x="534" y="214">今日已完成</text>
+    <text x="631" y="214">进行中</text>
+  </g>
+</svg>

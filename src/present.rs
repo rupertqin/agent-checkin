@@ -8,6 +8,7 @@ pub fn render(outcome: &CheckinOutcome) -> String {
         OutcomeKind::Claimed => format!("签到成功{}", detail(outcome)),
         OutcomeKind::AlreadyClaimed { note: Some(note) } => format!("今日已签（{note}）"),
         OutcomeKind::AlreadyClaimed { note: None } => format!("今日已签{}", detail(outcome)),
+        OutcomeKind::NotReady { reason } => format!("未到领取时间（{reason}）"),
     }
 }
 
@@ -66,6 +67,14 @@ mod tests {
     fn cache_hit_message_matches_legacy() {
         let hit = CheckinOutcome::already_with_note("缓存命中");
         assert_eq!(render(&hit), "今日已签（缓存命中）");
+    }
+
+    #[test]
+    fn not_ready_message_is_distinct_from_already_claimed() {
+        let not_ready = CheckinOutcome::not_ready("10:00 后开放");
+        assert_eq!(render(&not_ready), "未到领取时间（10:00 后开放）");
+        assert!(!not_ready.ok());
+        assert_eq!(not_ready.status_str(), "not_ready");
     }
 
     #[test]

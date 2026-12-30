@@ -21,6 +21,8 @@ pub fn workbuddy_spec() -> AppSpec {
         binary_path: "/Applications/WorkBuddy.app/Contents/MacOS/Electron".into(),
         port: 19222,
         url_keywords: vec!["renderer/index.html".into(), "workbuddy".into()],
+        bundle_ids: vec!["com.tencent.workbuddy.mac".into()],
+        aliases: vec!["WorkBuddy".into()],
     }
 }
 
@@ -28,10 +30,16 @@ pub fn workbuddy_intl_spec() -> AppSpec {
     AppSpec {
         key: "workbuddy_intl".into(),
         name: "WorkBuddy AI".into(),
-        app_path: "/Volumes/T9/Applications/WorkBuddy AI.app".into(),
-        binary_path: "/Volumes/T9/Applications/WorkBuddy AI.app/Contents/MacOS/Electron".into(),
+        app_path: "/Applications/WorkBuddy AI.app".into(),
+        binary_path: "/Applications/WorkBuddy AI.app/Contents/MacOS/Electron".into(),
         port: 19226,
         url_keywords: vec!["renderer/index.html".into(), "workbuddy".into()],
+        bundle_ids: vec!["com.workbuddy.workbuddy-ai".into()],
+        aliases: vec![
+            "WorkBuddy AI".into(),
+            "WorkBuddyAI".into(),
+            "WorkBuddy International".into(),
+        ],
     }
 }
 
@@ -118,6 +126,7 @@ mod tests {
             client: &mut client,
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
+            now_minutes: 10 * 60 + 5,
         };
         WorkbuddyStrategy.checkin(&mut ctx)
     }
@@ -149,6 +158,7 @@ mod tests {
             client: &mut client,
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
+            now_minutes: 10 * 60 + 5,
         };
         let outcome = WorkbuddyStrategy.checkin(&mut ctx);
         assert_eq!(present::render(&outcome), "未检测到 __wbInvoke 桥");
@@ -175,6 +185,7 @@ mod tests {
             client: &mut client,
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
+            now_minutes: 10 * 60 + 5,
         };
         let outcome = WorkbuddyStrategy.checkin(&mut ctx);
         assert_eq!(present::render(&outcome), "CDP 执行异常");

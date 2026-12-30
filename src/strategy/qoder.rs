@@ -6,6 +6,9 @@ use super::{poll_until, CheckinContext, CheckinStrategy};
 use crate::model::{AppSpec, CheckinOutcome, PointsUnit};
 
 const WORLD_NAME: &str = "agent_checkin";
+/// Qoder 每日积分活动 10:00 开放；在此之前无 `hasClaimableCampaign` 只表示「尚未开放」，
+/// 绝不能当作「今日已领取」。
+const QODER_OPEN_MINUTES: u32 = 10 * 60;
 const READY_EXPR: &str = "typeof window.qoderDesktop?.getCampaignStatus === 'function'";
 const AUTH_EXPR: &str = "(async()=>{try{const s=await window.qoderDesktop?.getAuthState?.();return s?.status||''}catch(e){return ''}})()";
 const STATUS_JS: &str = include_str!("../js/qoder_status.js");
@@ -28,6 +31,8 @@ pub fn qoder_cn_spec() -> AppSpec {
         binary_path: "/Applications/Qoder CN.app/Contents/MacOS/Electron".into(),
         port: 19224,
         url_keywords: vec!["qoder-cn-app://renderer".into(), "qoder".into()],
+        bundle_ids: vec!["com.qodercn.app".into()],
+        aliases: vec!["Qoder CN".into()],
     }
 }
 
@@ -39,6 +44,8 @@ pub fn qoder_intl_spec() -> AppSpec {
         binary_path: "/Applications/Qoder.app/Contents/MacOS/Electron".into(),
         port: 19225,
         url_keywords: vec!["qoder-app://renderer".into(), "qoder".into()],
+        bundle_ids: vec!["com.qoder.app".into()],
+        aliases: vec!["Qoder".into()],
     }
 }
 
@@ -118,6 +125,13 @@ impl CheckinStrategy for QoderStrategy {
             .get("hasClaimableCampaign")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+
+        // 10:00 前 Qoder 当日活动尚未开放，此时无「可领活动」只代表时间未到：
+        // 返回独立的 NotReady 状态（不算成功、不写「今日已签」，也不误报执行失败），
+        // 且无需打开活动弹窗；到 10:00 后自动打卡会重新触发。
+        if !has_claimable && ctx.now_minutes < QODER_OPEN_MINUTES {
+            return CheckinOutcome::not_ready("10:00 后开放");
+        }
 
         match ctx.client.evaluate(OPEN_JS) {
             Ok(Some(v)) => {
@@ -301,7 +315,12 @@ mod tests {
     use crate::strategy::{fast_timeouts, MockCdpClient};
     use serde_json::json;
 
-    fn run_qoder(status: Value, click: &'static str, text: &'static str) -> CheckinOutcome {
+    fn run_qoder_at(
+        status: Value,
+        click: &'static str,
+        text: &'static str,
+        now_minutes: u32,
+    ) -> CheckinOutcome {
         let mut client = MockCdpClient::new(move |expr, ctx_id| {
             if expr == READY_EXPR {
                 return Ok(Some(json!(true)));
@@ -335,8 +354,26 @@ mod tests {
             client: &mut client,
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
+            now_minutes,
         };
         QoderStrategy.checkin(&mut ctx)
+    }
+
+    fn run_qoder(status: Value, click: &'static str, text: &'static str) -> CheckinOutcome {
+        run_qoder_at(status, click, text, 10 * 60 + 5)
+    }
+
+    #[test]
+    fn before_ten_without_claimable_is_not_ready_not_already_claimed() {
+        let outcome = run_qoder_at(
+            json!({"campaignPopupUrl": "https://x", "hasClaimableCampaign": false}),
+            "none",
+            "",
+            9 * 60 + 59,
+        );
+        assert_eq!(present::render(&outcome), "未到领取时间（10:00 后开放）");
+        assert!(!outcome.ok());
+        assert_eq!(outcome.status_str(), "not_ready");
     }
 
     #[test]
@@ -432,6 +469,7 @@ mod tests {
             client: &mut client,
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
+            now_minutes: 10 * 60 + 5,
         };
         let outcome = QoderStrategy.checkin(&mut ctx);
         assert_eq!(present::render(&outcome), "获取活动状态失败");

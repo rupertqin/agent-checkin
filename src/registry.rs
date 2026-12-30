@@ -2,12 +2,14 @@
 //! 新增应用只需在策略模块提供 spec + strategy，并在此登记一行。
 
 use crate::config::{apply_overrides, Config};
-use crate::model::AppSpec;
+use crate::model::{AppSource, AppSpec};
 use crate::strategy::{qoder, trae_cn, workbuddy, CheckinStrategy};
 
 pub struct AppEntry {
     pub spec: AppSpec,
     pub strategy: Box<dyn CheckinStrategy>,
+    /// 应用路径来源（默认路径 / 自动扫描 / 配置 / 手动选择），由 Service 解析时填充。
+    pub source: AppSource,
 }
 
 pub fn default_entries() -> Vec<AppEntry> {
@@ -15,22 +17,27 @@ pub fn default_entries() -> Vec<AppEntry> {
         AppEntry {
             spec: workbuddy::workbuddy_spec(),
             strategy: workbuddy::strategy(),
+            source: AppSource::Default,
         },
         AppEntry {
             spec: workbuddy::workbuddy_intl_spec(),
             strategy: workbuddy::strategy(),
+            source: AppSource::Default,
         },
         AppEntry {
             spec: trae_cn::spec(),
             strategy: trae_cn::strategy(),
+            source: AppSource::Default,
         },
         AppEntry {
             spec: qoder::qoder_cn_spec(),
             strategy: qoder::strategy(),
+            source: AppSource::Default,
         },
         AppEntry {
             spec: qoder::qoder_intl_spec(),
             strategy: qoder::strategy(),
+            source: AppSource::Default,
         },
     ]
 }

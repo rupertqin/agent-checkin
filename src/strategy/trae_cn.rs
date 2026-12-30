@@ -21,6 +21,8 @@ pub fn spec() -> AppSpec {
         binary_path: "/Applications/Trae CN.app/Contents/MacOS/Electron".into(),
         port: 19223,
         url_keywords: vec!["workbench.html".into(), "solo-lite.html".into()],
+        bundle_ids: vec!["cn.trae.app".into()],
+        aliases: vec!["Trae CN".into()],
     }
 }
 
@@ -95,6 +97,7 @@ mod tests {
             client: &mut client,
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
+            now_minutes: 10 * 60 + 5,
         };
         TraeCnStrategy.checkin(&mut ctx)
     }

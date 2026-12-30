@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::cdp::CdpBackend;
-use crate::config::Timeouts;
+use crate::config::{AutoCheckinConfig, Timeouts};
 use crate::log;
 use crate::model::CheckinOutcome;
 use crate::present;
@@ -11,6 +11,7 @@ use crate::registry::AppEntry;
 use crate::state::StateStore;
 use crate::strategy::CheckinContext;
 use crate::sys::SystemOps;
+use crate::timeutil;
 
 #[derive(Debug, Clone)]
 pub struct AppRunResult {
@@ -19,15 +20,42 @@ pub struct AppRunResult {
     pub outcome: CheckinOutcome,
 }
 
-/// 本次拉起的客户端进程清理守卫：无论成功、失败还是提前返回都会触发 quit_by_port。
+/// 本次拉起的客户端进程清理守卫：无论成功、失败还是提前返回都会触发 quit_by_port；
+/// 仅当用户选择保留 CDP 实例继续作为客户端运行时才解除武装。
 struct LaunchGuard<'a> {
     port: u16,
     ops: &'a dyn SystemOps,
+    armed: bool,
 }
 
 impl Drop for LaunchGuard<'_> {
     fn drop(&mut self) {
-        self.ops.quit_by_port(self.port);
+        if self.armed {
+            self.ops.quit_by_port(self.port);
+        }
+    }
+}
+
+/// 已打开客户端「退出 → 带 CDP 重启 → 签到」流程的恢复守卫：无论成功、失败还是提前返回，
+/// 签到结束后都以正常方式（不带调试端口）重新打开客户端，恢复用户原先的状态。
+/// 若保留带 CDP 的实例作为恢复后的客户端，则解除武装，避免重复打开。
+struct RestoreGuard<'a> {
+    app_path: &'a str,
+    ops: &'a dyn SystemOps,
+    armed: bool,
+}
+
+impl Drop for RestoreGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(e) = self.ops.open_app(self.app_path) {
+            log::warn(
+                "sys",
+                &format!("重新打开客户端失败 {}: {e}", self.app_path),
+            );
+        }
     }
 }
 
@@ -40,13 +68,49 @@ pub fn run_all(
     state: &dyn StateStore,
     timeouts: &Timeouts,
 ) -> Vec<AppRunResult> {
+    let only: Option<Vec<String>> = only.map(|key| vec![key.to_string()]);
+    run_all_with(
+        entries,
+        force,
+        only.as_deref(),
+        ops,
+        backend,
+        state,
+        timeouts,
+        None,
+        false,
+        &|_| {},
+    )
+}
+
+/// 与 `run_all` 行为一致，并在每个应用完成时回调 `on_result`（可能来自并行工作线程）。
+/// CLI 传入空回调；UI 用它在后台任务中实时刷新各应用进度。
+///
+/// `only` 为要执行的应用 key 列表（`None` 表示全部）；`cycle` 提供自动打卡配置时，
+/// 缓存判定按各应用生效的自动打卡时刻（`time_for`）作为打卡周期日界进行——周期起点
+/// 之前的记录不再命中缓存，需要重新签到；为 `None` 时按自然日判定。
+/// `allow_relaunch` 表示用户已确认允许退出并重启正在运行但未开 CDP 端口的客户端
+/// （同时还需配置项 `auto_checkin_relaunch_running` 开启）；为 `false` 时保持旧行为，
+/// 直接返回失败而不退出客户端。
+pub fn run_all_with(
+    entries: &[AppEntry],
+    force: bool,
+    only: Option<&[String]>,
+    ops: &dyn SystemOps,
+    backend: &dyn CdpBackend,
+    state: &dyn StateStore,
+    timeouts: &Timeouts,
+    cycle: Option<&AutoCheckinConfig>,
+    allow_relaunch: bool,
+    on_result: &(dyn Fn(&AppRunResult) + Sync),
+) -> Vec<AppRunResult> {
     let selected: Vec<&AppEntry> = entries
         .iter()
-        .filter(|e| only.map_or(true, |k| k == e.spec.key))
+        .filter(|e| only.map_or(true, |keys| keys.iter().any(|k| k == &e.spec.key)))
         .collect();
     if selected.is_empty() {
-        if let Some(key) = only {
-            log::warn("main", &format!("未找到应用: {key}"));
+        if let Some(keys) = only {
+            log::warn("main", &format!("未找到应用: {}", keys.join(", ")));
         }
         return Vec::new();
     }
@@ -62,7 +126,19 @@ pub fn run_all(
                 .map(|entry| {
                     let entry: &AppEntry = entry;
                     scope.spawn(move || {
-                        run_app(entry, force, ops, backend, state, timeouts, run_deadline)
+                        let result = run_app(
+                            entry,
+                            force,
+                            ops,
+                            backend,
+                            state,
+                            timeouts,
+                            cycle,
+                            allow_relaunch,
+                            run_deadline,
+                        );
+                        on_result(&result);
+                        result
                     })
                 })
                 .collect();
@@ -91,17 +167,45 @@ fn run_app(
     backend: &dyn CdpBackend,
     state: &dyn StateStore,
     timeouts: &Timeouts,
+    cycle: Option<&AutoCheckinConfig>,
+    allow_relaunch: bool,
     run_deadline: Instant,
 ) -> AppRunResult {
     let started = Instant::now();
     let spec = &entry.spec;
-    let outcome = if !force && state.already_done_today(&spec.key) {
+    // 打卡周期内已成功签到才命中缓存：过了该应用的自动打卡时刻后，周期起点之前的记录需要重新签到。
+    let cached = !force
+        && match cycle {
+            Some(auto) => {
+                let (hour, minute) = auto.time_for(&spec.key);
+                state.already_done_in_cycle(&spec.key, hour, minute)
+            }
+            None => state.already_done_today(&spec.key),
+        };
+    let outcome = if cached {
         CheckinOutcome::already_with_note("缓存命中")
     } else {
         let outcome = if !ops.app_exists(&spec.app_path) {
             CheckinOutcome::failed("未安装客户端")
         } else {
-            run_checkin(entry, ops, backend, timeouts, run_deadline)
+            // 只有到达该应用自己的打卡时间，且用户已确认允许重启时，才可能退出已打开的客户端。
+            // 未到打卡时间的应用即使被上层传入 allow_relaunch=true，也绝不退出。
+            let due = cycle.map_or(true, |auto| {
+                let (hour, minute) = auto.time_for(&spec.key);
+                timeutil::local_minutes() >= hour * 60 + minute
+            });
+            let relaunch_running =
+                allow_relaunch && due && cycle.is_some_and(|auto| auto.relaunch_running);
+            let keep_cdp = cycle.is_some_and(|auto| auto.keep_cdp);
+            run_checkin(
+                entry,
+                ops,
+                backend,
+                timeouts,
+                run_deadline,
+                relaunch_running,
+                keep_cdp,
+            )
         };
         state.mark_done(&spec.key, &outcome);
         outcome
@@ -124,6 +228,8 @@ fn run_checkin(
     backend: &dyn CdpBackend,
     timeouts: &Timeouts,
     run_deadline: Instant,
+    relaunch_running: bool,
+    keep_cdp: bool,
 ) -> CheckinOutcome {
     let spec = &entry.spec;
     let remaining = || run_deadline.saturating_duration_since(Instant::now());
@@ -141,12 +247,30 @@ fn run_checkin(
         }
     };
     let mut guard: Option<LaunchGuard> = None;
+    // 声明在 guard 之前：离开作用域时先由 guard 关闭带 CDP 的实例，再由 restore 重新打开客户端。
+    let mut restore: Option<RestoreGuard> = None;
 
     if ws_url.is_none() {
         if ops.is_running(&spec.binary_path) {
-            return CheckinOutcome::failed(
-                "客户端已运行但未开 CDP 端口，需退出后由脚本重拉（或手动加 --remote-debugging-port）",
+            if !relaunch_running {
+                return CheckinOutcome::failed(
+                    "客户端已运行但未开 CDP 端口，需退出后由脚本重拉（或手动加 --remote-debugging-port）",
+                );
+            }
+            // 已打开的客户端无法事后开启 CDP 端口：先退出它，再带调试端口重启完成签到，
+            // 签到结束后由 RestoreGuard 以正常方式重新打开。
+            log::info(
+                &spec.key,
+                &format!("[{}] 客户端已运行但未开 CDP 端口，退出后带调试端口重启打卡", spec.name),
             );
+            if !ops.quit_running(&spec.binary_path) {
+                return CheckinOutcome::failed("无法退出已运行的客户端，请手动退出后重试");
+            }
+            restore = Some(RestoreGuard {
+                app_path: &spec.app_path,
+                ops,
+                armed: true,
+            });
         }
         if ops.port_in_use(port) {
             match ops.free_port() {
@@ -169,7 +293,11 @@ fn run_checkin(
             log::warn(&spec.key, &format!("启动客户端失败: {e}"));
             return CheckinOutcome::failed("启动客户端失败");
         }
-        guard = Some(LaunchGuard { port, ops });
+        guard = Some(LaunchGuard {
+            port,
+            ops,
+            armed: true,
+        });
         let wait = timeouts.wait_ready().min(remaining());
         match backend.wait_for_target(port, &spec.url_keywords, wait, timeouts.poll_interval()) {
             Some(url) => ws_url = Some(url),
@@ -194,6 +322,7 @@ fn run_checkin(
             client: client.as_mut(),
             timeouts,
             deadline: run_deadline,
+            now_minutes: timeutil::local_minutes(),
         };
         if remaining().is_zero() {
             CheckinOutcome::failed("执行超时")
@@ -203,7 +332,18 @@ fn run_checkin(
     };
 
     drop(client);
+    if keep_cdp && restore.is_some() {
+        // 用户选择「保留 CDP 实例」：此带调试端口的实例就是恢复后的客户端，
+        // 不再清理端口，也不再以正常方式重复打开（只对原本已打开的客户端生效）。
+        if let Some(g) = guard.as_mut() {
+            g.armed = false;
+        }
+        if let Some(r) = restore.as_mut() {
+            r.armed = false;
+        }
+    }
     drop(guard);
+    drop(restore);
     outcome
 }
 
@@ -269,6 +409,11 @@ mod tests {
         launched: Mutex<Vec<u16>>,
         quit: Mutex<Vec<u16>>,
         notifications: Mutex<Vec<(String, String)>>,
+        /// `quit_running` 模拟：是否退出失败（默认成功退出并把 `stopped` 置真）。
+        quit_fails: bool,
+        stopped: std::sync::atomic::AtomicBool,
+        quit_running_calls: Mutex<Vec<String>>,
+        reopened: Mutex<Vec<String>>,
     }
 
     impl SystemOps for MockOps {
@@ -276,7 +421,7 @@ mod tests {
             self.app_exists
         }
         fn is_running(&self, _binary_path: &str) -> bool {
-            self.running
+            self.running && !self.stopped.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn launch_with_cdp(&self, _app_path: &str, port: u16) -> Result<(), String> {
             if self.launch_fails {
@@ -299,6 +444,22 @@ mod tests {
         }
         fn free_port(&self) -> Option<u16> {
             self.free_port
+        }
+        fn quit_running(&self, binary_path: &str) -> bool {
+            self.quit_running_calls
+                .lock()
+                .unwrap()
+                .push(binary_path.to_string());
+            if self.quit_fails {
+                return false;
+            }
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        fn open_app(&self, app_path: &str) -> Result<(), String> {
+            self.reopened.lock().unwrap().push(app_path.to_string());
+            Ok(())
         }
     }
 
@@ -379,8 +540,11 @@ mod tests {
                 binary_path: format!("/Applications/{key}.app/Contents/MacOS/Electron"),
                 port: 19000,
                 url_keywords: vec!["kw".into()],
+                bundle_ids: vec![],
+                aliases: vec![],
             },
             strategy: Box::new(TestStrategy(outcome)),
+            source: crate::model::AppSource::Default,
         }
     }
 
@@ -428,6 +592,91 @@ mod tests {
         assert!(ops.launched.lock().unwrap().is_empty());
         assert!(ops.quit.lock().unwrap().is_empty());
         assert!(state.marked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cycle_cache_rechecks_records_before_scheduled_time() {
+        struct CycleState {
+            today_done: bool,
+            cycle_done: bool,
+        }
+        impl StateStore for CycleState {
+            fn today(&self) -> String {
+                "2026-12-31".into()
+            }
+            fn already_done_today(&self, _key: &str) -> bool {
+                self.today_done
+            }
+            fn mark_done(&self, _key: &str, _outcome: &CheckinOutcome) {}
+            fn already_done_in_cycle(&self, key: &str, hour: u32, minute: u32) -> bool {
+                // 使用应用级覆盖时间（workbuddy 单独设置为 10:05），而非全局 09:00。
+                assert_eq!(key, "workbuddy");
+                assert_eq!((hour, minute), (10, 5));
+                self.cycle_done
+            }
+        }
+
+        let ops = MockOps {
+            app_exists: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            wait_target: None,
+            connect_fails: false,
+        };
+        let e = entry("workbuddy", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let mut auto = AutoCheckinConfig {
+            enabled: true,
+            hour: 9,
+            minute: 0,
+            on_start: true,
+            app_times: Default::default(),
+            relaunch_running: true,
+            keep_cdp: false,
+        };
+        auto.app_times.insert("workbuddy".into(), (10, 5));
+
+        // 当日有成功记录但不在当前周期内（早于自动打卡时刻）：忽略缓存重新签到。
+        let state = CycleState {
+            today_done: true,
+            cycle_done: false,
+        };
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto),
+            false,
+            &|_| {},
+        );
+        assert!(matches!(results[0].outcome.kind, OutcomeKind::Claimed));
+
+        // 当前周期内已签到：命中缓存，不启动客户端。
+        let state = CycleState {
+            today_done: true,
+            cycle_done: true,
+        };
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto),
+            false,
+            &|_| {},
+        );
+        assert!(matches!(
+            &results[0].outcome.kind,
+            OutcomeKind::AlreadyClaimed { note: Some(note) } if note == "缓存命中"
+        ));
     }
 
     #[test]
@@ -484,6 +733,294 @@ mod tests {
             present::render(&result.outcome),
             "客户端已运行但未开 CDP 端口，需退出后由脚本重拉（或手动加 --remote-debugging-port）"
         );
+        assert!(ops.quit_running_calls.lock().unwrap().is_empty());
+        assert!(ops.reopened.lock().unwrap().is_empty());
+    }
+
+    fn auto_config(relaunch_running: bool) -> AutoCheckinConfig {
+        auto_config_with(relaunch_running, false)
+    }
+
+    fn auto_config_with(relaunch_running: bool, keep_cdp: bool) -> AutoCheckinConfig {
+        AutoCheckinConfig {
+            enabled: true,
+            hour: 0,
+            minute: 0,
+            on_start: true,
+            app_times: Default::default(),
+            relaunch_running,
+            keep_cdp,
+        }
+    }
+
+    #[test]
+    fn relaunch_running_restarts_open_client_then_restores_it() {
+        let ops = MockOps {
+            app_exists: true,
+            running: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let state = MockState::new(&[]);
+        let e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto_config(true)),
+            true,
+            &|_| {},
+        );
+        assert!(matches!(results[0].outcome.kind, OutcomeKind::Claimed));
+        // 已运行客户端先被退出，再带 CDP 端口重启，签到后清理并用正常方式重新打开。
+        assert_eq!(*ops.quit_running_calls.lock().unwrap(), vec![e.spec.binary_path.clone()]);
+        assert_eq!(*ops.launched.lock().unwrap(), vec![19000]);
+        assert_eq!(*ops.quit.lock().unwrap(), vec![19000]);
+        assert_eq!(*ops.reopened.lock().unwrap(), vec![e.spec.app_path.clone()]);
+    }
+
+    #[test]
+    fn keep_cdp_leaves_relaunched_client_running_without_second_quit() {
+        let ops = MockOps {
+            app_exists: true,
+            running: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let state = MockState::new(&[]);
+        let e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto_config_with(true, true)),
+            true,
+            &|_| {},
+        );
+        assert!(matches!(results[0].outcome.kind, OutcomeKind::Claimed));
+        // 只退出原本已打开的实例一次；CDP 实例保留继续运行（不清理端口、不重复正常重开）。
+        assert_eq!(*ops.quit_running_calls.lock().unwrap(), vec![e.spec.binary_path.clone()]);
+        assert_eq!(*ops.launched.lock().unwrap(), vec![19000]);
+        assert!(ops.quit.lock().unwrap().is_empty());
+        assert!(ops.reopened.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keep_cdp_still_cleans_up_client_that_was_not_originally_open() {
+        let ops = MockOps {
+            app_exists: true,
+            running: false,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let state = MockState::new(&[]);
+        let e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto_config_with(true, true)),
+            true,
+            &|_| {},
+        );
+        assert!(matches!(results[0].outcome.kind, OutcomeKind::Claimed));
+        assert!(ops.quit_running_calls.lock().unwrap().is_empty());
+        assert_eq!(*ops.quit.lock().unwrap(), vec![19000]);
+        assert!(ops.reopened.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn relaunch_running_reopens_client_even_when_launch_fails() {
+        let ops = MockOps {
+            app_exists: true,
+            running: true,
+            launch_fails: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: None,
+            connect_fails: false,
+        };
+        let state = MockState::new(&[]);
+        let e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto_config(true)),
+            true,
+            &|_| {},
+        );
+        assert_eq!(present::render(&results[0].outcome), "启动客户端失败");
+        assert_eq!(*ops.reopened.lock().unwrap(), vec![e.spec.app_path.clone()]);
+    }
+
+    #[test]
+    fn relaunch_running_reports_when_quit_fails() {
+        let ops = MockOps {
+            app_exists: true,
+            running: true,
+            quit_fails: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let state = MockState::new(&[]);
+        let e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto_config(true)),
+            true,
+            &|_| {},
+        );
+        assert_eq!(
+            present::render(&results[0].outcome),
+            "无法退出已运行的客户端，请手动退出后重试"
+        );
+        assert!(ops.launched.lock().unwrap().is_empty());
+        assert!(ops.reopened.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn relaunch_running_disabled_keeps_failure_without_quitting() {
+        let ops = MockOps {
+            app_exists: true,
+            running: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: None,
+            connect_fails: false,
+        };
+        let state = MockState::new(&[]);
+        let e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto_config(false)),
+            true,
+            &|_| {},
+        );
+        assert!(matches!(results[0].outcome.kind, OutcomeKind::Failed { .. }));
+        assert!(ops.quit_running_calls.lock().unwrap().is_empty());
+        assert!(ops.launched.lock().unwrap().is_empty());
+        assert!(ops.reopened.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn relaunch_requires_user_confirmation() {
+        // 配置允许重启，但本次运行未获用户确认（allow_relaunch = false）：不退出客户端，保持失败。
+        let ops = MockOps {
+            app_exists: true,
+            running: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let state = MockState::new(&[]);
+        let e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto_config(true)),
+            false,
+            &|_| {},
+        );
+        assert!(matches!(results[0].outcome.kind, OutcomeKind::Failed { .. }));
+        assert!(ops.quit_running_calls.lock().unwrap().is_empty());
+        assert!(ops.launched.lock().unwrap().is_empty());
+        assert!(ops.reopened.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn relaunch_never_quits_before_scheduled_time() {
+        let now_minutes = crate::timeutil::local_minutes();
+        if now_minutes >= 23 * 60 + 59 {
+            return; // 临近午夜无法构造当日更晚的打卡时刻
+        }
+        let ops = MockOps {
+            app_exists: true,
+            running: true,
+            ..Default::default()
+        };
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let state = MockState::new(&[]);
+        let e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        let mut auto = auto_config(true);
+        auto.hour = 23;
+        auto.minute = 59;
+        let results = run_all_with(
+            std::slice::from_ref(&e),
+            true,
+            None,
+            &ops,
+            &backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto),
+            true,
+            &|_| {},
+        );
+        assert!(matches!(results[0].outcome.kind, OutcomeKind::Failed { .. }));
+        assert!(ops.quit_running_calls.lock().unwrap().is_empty());
+        assert!(ops.launched.lock().unwrap().is_empty());
+        assert!(ops.reopened.lock().unwrap().is_empty());
     }
 
     #[test]
