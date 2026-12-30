@@ -1,2 +1,5 @@
 .workbuddy-ai
 logs
+/target
+/ui/target
+/dist
