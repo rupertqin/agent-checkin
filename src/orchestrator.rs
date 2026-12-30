@@ -97,12 +97,15 @@ fn run_app(
     let spec = &entry.spec;
     let outcome = if !force && state.already_done_today(&spec.key) {
         CheckinOutcome::already_with_note("缓存命中")
-    } else if !ops.app_exists(&spec.app_path) {
-        CheckinOutcome::failed("未安装客户端")
     } else {
-        run_checkin(entry, ops, backend, timeouts, run_deadline)
+        let outcome = if !ops.app_exists(&spec.app_path) {
+            CheckinOutcome::failed("未安装客户端")
+        } else {
+            run_checkin(entry, ops, backend, timeouts, run_deadline)
+        };
+        state.mark_done(&spec.key, &outcome);
+        outcome
     };
-    state.mark_done(&spec.key, &outcome);
     let message = present::render(&outcome);
     log::info(
         &spec.name,
@@ -235,6 +238,16 @@ mod tests {
             _world_name: &str,
         ) -> Result<Option<u64>, CdpError> {
             Ok(None)
+        }
+        fn iframe_targets(&mut self) -> Result<Vec<(String, String)>, CdpError> {
+            Ok(Vec::new())
+        }
+        fn evaluate_in_target(
+            &mut self,
+            _target_id: &str,
+            _expr: &str,
+        ) -> Result<Option<serde_json::Value>, CdpError> {
+            Err(CdpError::NoValue)
         }
     }
 
@@ -414,6 +427,7 @@ mod tests {
         assert_eq!(present::render(&result.outcome), "今日已签（缓存命中）");
         assert!(ops.launched.lock().unwrap().is_empty());
         assert!(ops.quit.lock().unwrap().is_empty());
+        assert!(state.marked.lock().unwrap().is_empty());
     }
 
     #[test]

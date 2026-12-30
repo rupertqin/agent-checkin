@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use super::{poll_until, CheckinContext, CheckinStrategy};
@@ -5,8 +7,9 @@ use crate::model::{AppSpec, CheckinOutcome, PointsUnit};
 
 const WORLD_NAME: &str = "agent_checkin";
 const READY_EXPR: &str = "typeof window.qoderDesktop?.getCampaignStatus === 'function'";
+const AUTH_EXPR: &str = "(async()=>{try{const s=await window.qoderDesktop?.getAuthState?.();return s?.status||''}catch(e){return ''}})()";
 const STATUS_JS: &str = include_str!("../js/qoder_status.js");
-const OPEN_TEMPLATE: &str = include_str!("../js/qoder_open.js");
+const OPEN_JS: &str = include_str!("../js/qoder_open.js");
 const CLICK_JS: &str = include_str!("../js/qoder_click.js");
 const CLOSE_JS: &str = include_str!("../js/qoder_close.js");
 const READ_TEXT_JS: &str = include_str!("../js/qoder_read_text.js");
@@ -44,6 +47,26 @@ fn is_external_frame(url: &str) -> bool {
 }
 
 fn parse_points(text: &str) -> Option<i64> {
+    // 优先匹配紧跟 Credits / 积分 的数字，避免误取倒计时中的数字。
+    let lower = text.to_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if let Ok(num) = lower[start..i].parse::<i64>() {
+                let rest = lower[i..].trim_start();
+                if rest.starts_with("credits") || rest.starts_with("积分") {
+                    return Some(num);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
     text.split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
         .find_map(|s| s.parse::<i64>().ok())
@@ -58,7 +81,15 @@ impl CheckinStrategy for QoderStrategy {
             matches!(ctx.client.evaluate(READY_EXPR), Ok(Some(v)) if v.as_bool() == Some(true))
         });
 
-        // 轮询活动状态接口直到返回对象/null，替代原先固定 2s sleep。
+        let auth_deadline = ctx.sub_deadline(ctx.timeouts.bridge_timeout());
+        let auth_ok = poll_until(auth_deadline, interval, || {
+            matches!(ctx.client.evaluate(AUTH_EXPR), Ok(Some(v)) if v.as_str() == Some("signed-in"))
+        });
+        if !auth_ok {
+            return CheckinOutcome::failed("未登录");
+        }
+
+        // 轮询活动状态接口直到返回对象，替代原先固定 2s sleep。
         let status_deadline = ctx.sub_deadline(ctx.timeouts.settle_timeout());
         let mut last_status: Option<Value> = None;
         let _ = poll_until(status_deadline, interval, || {
@@ -74,6 +105,9 @@ impl CheckinStrategy for QoderStrategy {
         let Some(camp) = last_status else {
             return CheckinOutcome::failed("获取活动状态失败");
         };
+        if !camp.is_object() {
+            return CheckinOutcome::failed("获取活动状态为空");
+        }
 
         let url = camp
             .get("campaignPopupUrl")
@@ -85,75 +119,165 @@ impl CheckinStrategy for QoderStrategy {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let arg = serde_json::json!({
-            "campaignUrl": url,
-            "language": "zh-CN",
-            "theme": "light",
-            "source": "usage_panel",
-            "reopened": false,
-        });
-        let open_js = OPEN_TEMPLATE.replace("__ARGS__", &arg.to_string());
-        match ctx.client.evaluate(&open_js) {
+        match ctx.client.evaluate(OPEN_JS) {
             Ok(Some(v)) => {
                 if let Some(s) = v.as_str() {
                     if s.starts_with("ERR:") {
+                        let _ = ctx.client.evaluate(CLOSE_JS);
                         return CheckinOutcome::failed(s);
                     }
                 }
             }
-            Ok(None) => {}
-            Err(e) => crate::log::debug("qoder", &format!("openCampaignSurface 无返回: {e}")),
+            Ok(None) => {
+                let _ = ctx.client.evaluate(CLOSE_JS);
+                return CheckinOutcome::failed("打开活动页面失败");
+            }
+            Err(e) => {
+                crate::log::debug("qoder", &format!("打开活动页面失败: {e}"));
+                let _ = ctx.client.evaluate(CLOSE_JS);
+                return CheckinOutcome::failed("打开活动页面失败");
+            }
         }
 
-        // 轮询等待活动 iframe 出现，替代固定 3s sleep。
+        // 轮询等待活动 iframe 出现（兼容同进程 iframe 与 OOPIF 目标），替代固定 3s sleep。
         let frames_deadline = ctx.sub_deadline(ctx.timeouts.settle_timeout());
         let mut frames: Vec<(String, String)> = Vec::new();
+        let mut targets: Vec<(String, String)> = Vec::new();
         let _ = poll_until(frames_deadline, interval, || {
             frames = ctx.client.frame_urls().unwrap_or_default();
+            targets = ctx.client.iframe_targets().unwrap_or_default();
             frames.iter().any(|(_, u)| is_external_frame(u))
+                || targets.iter().any(|(_, u)| is_external_frame(u))
         });
 
         let mut claimed = false;
         let mut iframe_text = String::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+
         for (frame_id, frame_url) in frames {
             if !is_external_frame(&frame_url) {
                 continue;
             }
+            seen_urls.insert(frame_url);
             let Ok(Some(cid)) = ctx.client.isolated_context(&frame_id, WORLD_NAME) else {
                 continue;
             };
-            match ctx.client.evaluate_in(CLICK_JS, Some(cid)) {
-                Ok(Some(v)) if v.as_str() == Some("clicked") => {
-                    claimed = true;
+
+            let click_deadline = ctx.sub_deadline(ctx.timeouts.bridge_timeout());
+            let mut last_text = String::new();
+            let _ = poll_until(click_deadline, interval, || {
+                match ctx.client.evaluate_in(CLICK_JS, Some(cid)) {
+                    Ok(Some(v)) if v.as_str() == Some("clicked") => {
+                        claimed = true;
+                        return true;
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
+                if let Ok(Some(v)) = ctx.client.evaluate_in(READ_TEXT_JS, Some(cid)) {
+                    if let Some(t) = v.as_str() {
+                        let clipped: String = t.chars().take(500).collect();
+                        if !clipped.is_empty() {
+                            last_text = clipped;
+                        }
+                        if last_text.contains("已领取")
+                            || last_text.to_lowercase().contains("claimed")
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
 
             // 点击后轮询读取 iframe 文本（含“已领取”/积分），替代固定 2s sleep。
-            let text_deadline = ctx.sub_deadline(ctx.timeouts.settle_timeout());
-            let mut last_text: Option<String> = None;
-            let _ = poll_until(text_deadline, interval, || {
-                match ctx.client.evaluate_in(READ_TEXT_JS, Some(cid)) {
-                    Ok(Some(v)) => {
-                        if let Some(t) = v.as_str() {
-                            let clipped: String = t.chars().take(500).collect();
-                            let non_empty = !clipped.is_empty();
-                            last_text = Some(clipped);
-                            return non_empty;
+            if claimed {
+                let text_deadline = ctx.sub_deadline(ctx.timeouts.settle_timeout());
+                let mut last_text: Option<String> = None;
+                let _ = poll_until(text_deadline, interval, || {
+                    match ctx.client.evaluate_in(READ_TEXT_JS, Some(cid)) {
+                        Ok(Some(v)) => {
+                            if let Some(t) = v.as_str() {
+                                let clipped: String = t.chars().take(500).collect();
+                                let non_empty = !clipped.is_empty();
+                                last_text = Some(clipped);
+                                return non_empty;
+                            }
+                            false
                         }
-                        false
+                        _ => false,
                     }
-                    _ => false,
+                });
+                if let Some(t) = last_text {
+                    iframe_text = t;
                 }
+            } else if !last_text.is_empty() {
+                iframe_text = last_text;
+            }
+        }
+
+        for (target_id, target_url) in targets {
+            if !is_external_frame(&target_url) || seen_urls.contains(&target_url) {
+                continue;
+            }
+            seen_urls.insert(target_url);
+
+            let click_deadline = ctx.sub_deadline(ctx.timeouts.bridge_timeout());
+            let mut last_text = String::new();
+            let _ = poll_until(click_deadline, interval, || {
+                match ctx.client.evaluate_in_target(&target_id, CLICK_JS) {
+                    Ok(Some(v)) if v.as_str() == Some("clicked") => {
+                        claimed = true;
+                        return true;
+                    }
+                    _ => {}
+                }
+                if let Ok(Some(v)) = ctx.client.evaluate_in_target(&target_id, READ_TEXT_JS) {
+                    if let Some(t) = v.as_str() {
+                        let clipped: String = t.chars().take(500).collect();
+                        if !clipped.is_empty() {
+                            last_text = clipped;
+                        }
+                        if last_text.contains("已领取")
+                            || last_text.to_lowercase().contains("claimed")
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
             });
-            if let Some(t) = last_text {
-                iframe_text = t;
+
+            if claimed {
+                let text_deadline = ctx.sub_deadline(ctx.timeouts.settle_timeout());
+                let mut last_text: Option<String> = None;
+                let _ = poll_until(text_deadline, interval, || {
+                    match ctx.client.evaluate_in_target(&target_id, READ_TEXT_JS) {
+                        Ok(Some(v)) => {
+                            if let Some(t) = v.as_str() {
+                                let clipped: String = t.chars().take(500).collect();
+                                let non_empty = !clipped.is_empty();
+                                last_text = Some(clipped);
+                                return non_empty;
+                            }
+                            false
+                        }
+                        _ => false,
+                    }
+                });
+                if let Some(t) = last_text {
+                    iframe_text = t;
+                }
+            } else if !last_text.is_empty() {
+                iframe_text = last_text;
             }
         }
 
         let _ = ctx.client.evaluate(CLOSE_JS);
 
-        let already = !claimed && (iframe_text.contains("已领取") || !has_claimable);
+        let already = !claimed
+            && (iframe_text.contains("已领取")
+                || iframe_text.to_lowercase().contains("claimed")
+                || !has_claimable);
         if claimed || already {
             if already {
                 CheckinOutcome::already_with_note("无可领活动")
@@ -182,11 +306,14 @@ mod tests {
             if expr == READY_EXPR {
                 return Ok(Some(json!(true)));
             }
+            if expr == AUTH_EXPR {
+                return Ok(Some(json!("signed-in")));
+            }
             if expr == STATUS_JS {
                 return Ok(Some(status.clone()));
             }
-            if expr.contains("openCampaignSurface") {
-                return Ok(Some(Value::Null));
+            if expr == OPEN_JS {
+                return Ok(Some(json!("opened")));
             }
             if expr == CLOSE_JS {
                 return Ok(None);
@@ -199,10 +326,10 @@ mod tests {
             }
             Ok(Some(Value::Null))
         });
-        client.frames = vec![
-            ("root".into(), "qoder-cn-app://renderer".into()),
-            ("child".into(), "https://activity.example.com/checkin".into()),
-        ];
+        client.targets = vec![(
+            "child".into(),
+            "https://activity.example.com/checkin".into(),
+        )];
         let timeouts = fast_timeouts();
         let mut ctx = CheckinContext {
             client: &mut client,
@@ -243,6 +370,26 @@ mod tests {
     }
 
     #[test]
+    fn already_text_contains_claimed_english() {
+        let outcome = run_qoder(
+            json!({"campaignPopupUrl": "https://x", "hasClaimableCampaign": true}),
+            "none",
+            "Claim 100 Credits Daily\n15:36:03\nClaimed",
+        );
+        assert_eq!(present::render(&outcome), "今日已签（无可领活动）");
+    }
+
+    #[test]
+    fn claimed_english_uses_credits_number() {
+        let outcome = run_qoder(
+            json!({"campaignPopupUrl": "https://x", "hasClaimableCampaign": true}),
+            "clicked",
+            "Claim 100 Credits Daily\n15:36:03\n+ 100 Credits\nClaimed",
+        );
+        assert_eq!(present::render(&outcome), "签到成功 +100 Credits");
+    }
+
+    #[test]
     fn button_missing() {
         let outcome = run_qoder(
             json!({"campaignPopupUrl": "https://x", "hasClaimableCampaign": true}),
@@ -263,9 +410,10 @@ mod tests {
     }
 
     #[test]
-    fn null_status_is_treated_as_nothing_claimable() {
+    fn null_status_is_treated_as_failure() {
         let outcome = run_qoder(Value::Null, "none", "");
-        assert_eq!(present::render(&outcome), "今日已签（无可领活动）");
+        assert_eq!(present::render(&outcome), "获取活动状态为空");
+        assert!(!outcome.ok());
     }
 
     #[test]
@@ -273,6 +421,8 @@ mod tests {
         let mut client = MockCdpClient::new(|expr, _| {
             if expr == READY_EXPR {
                 Ok(Some(json!(true)))
+            } else if expr == AUTH_EXPR {
+                Ok(Some(json!("signed-in")))
             } else {
                 Err(crate::cdp::CdpError::NoValue)
             }

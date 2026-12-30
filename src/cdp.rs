@@ -46,6 +46,10 @@ pub trait CdpClient {
     fn evaluate_in(&mut self, expr: &str, context_id: Option<u64>) -> Result<Option<Value>, CdpError>;
     fn frame_urls(&mut self) -> Result<Vec<(String, String)>, CdpError>;
     fn isolated_context(&mut self, frame_id: &str, world_name: &str) -> Result<Option<u64>, CdpError>;
+    /// 列出独立进程 iframe（OOPIF）目标：(target_id, url)。
+    fn iframe_targets(&mut self) -> Result<Vec<(String, String)>, CdpError>;
+    /// 在独立进程 iframe 目标中执行表达式。
+    fn evaluate_in_target(&mut self, target_id: &str, expr: &str) -> Result<Option<Value>, CdpError>;
 }
 
 /// 连接与探测能力抽象，便于编排层用 mock 做回归测试。
@@ -199,18 +203,6 @@ pub fn find_target_ws(
             }
         }
     }
-    for t in arr {
-        if t.get("type").and_then(Value::as_str) != Some("page") {
-            continue;
-        }
-        let url = t.get("url").and_then(Value::as_str).unwrap_or("").to_lowercase();
-        if url.contains("background") {
-            continue;
-        }
-        if let Some(ws) = t.get("webSocketDebuggerUrl").and_then(Value::as_str) {
-            return Ok(Some(ws.to_string()));
-        }
-    }
     Ok(None)
 }
 
@@ -294,9 +286,21 @@ impl WsCdpClient {
 
     /// 发送任意 CDP 命令并返回完整 result 对象，超时返回 CdpError::Timeout。
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, CdpError> {
+        self.call_session(method, params, None)
+    }
+
+    fn call_session(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, CdpError> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let msg = json!({ "id": id, "method": method, "params": params });
+        let mut msg = json!({ "id": id, "method": method, "params": params });
+        if let Some(sid) = session_id {
+            msg["sessionId"] = json!(sid);
+        }
         self.ws
             .send(Message::Text(msg.to_string()))
             .map_err(map_ws_err)?;
@@ -348,6 +352,15 @@ impl WsCdpClient {
         expr: &str,
         context_id: Option<u64>,
     ) -> Result<Option<Value>, CdpError> {
+        self.eval_in_session(expr, context_id, None)
+    }
+
+    fn eval_in_session(
+        &mut self,
+        expr: &str,
+        context_id: Option<u64>,
+        session_id: Option<&str>,
+    ) -> Result<Option<Value>, CdpError> {
         let mut params = json!({
             "expression": expr,
             "returnByValue": true,
@@ -356,7 +369,7 @@ impl WsCdpClient {
         if let Some(cid) = context_id {
             params["contextId"] = json!(cid);
         }
-        let r = self.call("Runtime.evaluate", params)?;
+        let r = self.call_session("Runtime.evaluate", params, session_id)?;
         if let Some(exc) = r.get("exceptionDetails") {
             let desc = exc
                 .get("exception")
@@ -413,6 +426,47 @@ impl CdpClient for WsCdpClient {
             json!({ "frameId": frame_id, "worldName": world_name }),
         )?;
         Ok(r.get("executionContextId").and_then(Value::as_u64))
+    }
+
+    fn iframe_targets(&mut self) -> Result<Vec<(String, String)>, CdpError> {
+        let r = self.call("Target.getTargets", json!({}))?;
+        let mut out = Vec::new();
+        if let Some(arr) = r.get("targetInfos").and_then(Value::as_array) {
+            for t in arr {
+                if t.get("type").and_then(Value::as_str) != Some("iframe") {
+                    continue;
+                }
+                let id = t
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let url = t
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() {
+                    out.push((id, url));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn evaluate_in_target(&mut self, target_id: &str, expr: &str) -> Result<Option<Value>, CdpError> {
+        let attached = self.call(
+            "Target.attachToTarget",
+            json!({ "targetId": target_id, "flatten": true }),
+        )?;
+        let session_id = attached
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CdpError::Protocol("attachToTarget 缺少 sessionId".into()))?
+            .to_string();
+        let result = self.eval_in_session(expr, None, Some(&session_id));
+        let _ = self.call("Target.detachFromTarget", json!({ "sessionId": session_id }));
+        result
     }
 }
 

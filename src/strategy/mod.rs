@@ -52,9 +52,13 @@ pub fn poll_until(deadline: Instant, interval: Duration, mut probe: impl FnMut()
 }
 
 #[cfg(test)]
+pub(crate) const TARGET_CONTEXT: u64 = u64::MAX;
+
+#[cfg(test)]
 pub(crate) struct MockCdpClient {
     pub handler: Box<dyn FnMut(&str, Option<u64>) -> Result<Option<serde_json::Value>, crate::cdp::CdpError>>,
     pub frames: Vec<(String, String)>,
+    pub targets: Vec<(String, String)>,
     pub isolated: Option<u64>,
 }
 
@@ -67,6 +71,7 @@ impl MockCdpClient {
         Self {
             handler: Box::new(handler),
             frames: Vec::new(),
+            targets: Vec::new(),
             isolated: Some(1),
         }
     }
@@ -96,6 +101,18 @@ impl CdpClient for MockCdpClient {
         _world_name: &str,
     ) -> Result<Option<u64>, crate::cdp::CdpError> {
         Ok(self.isolated)
+    }
+
+    fn iframe_targets(&mut self) -> Result<Vec<(String, String)>, crate::cdp::CdpError> {
+        Ok(self.targets.clone())
+    }
+
+    fn evaluate_in_target(
+        &mut self,
+        _target_id: &str,
+        expr: &str,
+    ) -> Result<Option<serde_json::Value>, crate::cdp::CdpError> {
+        (self.handler)(expr, Some(TARGET_CONTEXT))
     }
 }
 
