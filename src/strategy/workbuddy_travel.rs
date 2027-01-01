@@ -278,7 +278,9 @@ mod tests {
         fn launch_with_cdp(&self, _: &str, _: u16) -> Result<(), String> {
             Ok(())
         }
-        fn quit_by_port(&self, _: u16) {}
+        fn quit_by_port(&self, _: u16) -> bool {
+            true
+        }
         fn notify(&self, _: &str, _: &str) {}
         fn port_in_use(&self, _: u16) -> bool {
             false

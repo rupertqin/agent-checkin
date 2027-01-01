@@ -277,8 +277,8 @@ WorkBuddy 的每日打卡同时处理成长计划「派猫猫（Buddy）去旅�
 ## 行为与安全说明
 
 - 所有 CDP 读写、连接、HTTP 探测均有超时上限；单次运行有全局超时（默认 180s）。
-- 本次临时拉起的客户端由 RAII 守卫保证退出时清理，按端口定位全部监听 PID 逐个发送 SIGTERM。进程探测优先使用 `pgrep -fl`（回退 `ps`），带 CDP 启动时使用 `open -nga` 强制新实例，避免目标应用的常驻守护进程或单实例锁吞掉 `--remote-debugging-port` 参数；可执行文件路径按 `Info.plist` 的 `CFBundleExecutable` 解析（如 Qoder CN 为 `Qoder CN`、Qoder 为 `Qoder`，而非 `Electron`）。
-- 客户端已打开但未开 CDP 端口时：界面会在退出前弹出模态确认框，用户确认后 `auto_checkin_relaunch_running` 才会退出该客户端（SIGTERM，6 秒内未退出则对残留进程 SIGKILL），再带调试端口重启签到；默认结束后由恢复守卫清理临时实例并以正常方式（不带调试端口）重新打开，期间客户端会短暂关闭，如有未保存内容请选择「跳过这些应用」、关闭该选项（`auto_checkin_relaunch_running: false`）或先手动保存。若开启 `auto_checkin_keep_cdp: true`，则保留带调试端口的实例继续运行（只退出一次），但 `127.0.0.1` 上的 CDP WebSocket 会持续允许本机进程执行页面 JS、读取会话与令牌（`--remote-allow-origins` 仅防浏览器跨源，不防本机进程），请仅在可信环境开启；手动关闭该客户端后端口随之消失。CLI 需显式加 `--relaunch-running` 才允许退出重启；否则直接跳过（不写失败记录）并提示漏签。
+- 本次临时拉起的客户端由 RAII 守卫保证退出时清理：按端口定位监听 PID 逐个发送 SIGTERM，等待进程退出（5 秒），超时后对残留进程 SIGKILL 并校验端口与进程均已消失；清理失败会记入警告日志。按端口清理与按路径退出共用同一套「等待退出 + SIGKILL + 确认」语义，避免临时实例残留导致原本关闭的客户端打卡后仍开着。进程探测优先使用 `pgrep -fl`（回退 `ps`），带 CDP 启动时使用 `open -nga` 强制新实例，避免目标应用的常驻守护进程或单实例锁吞掉 `--remote-debugging-port` 参数；可执行文件路径按 `Info.plist` 的 `CFBundleExecutable` 解析（如 Qoder CN 为 `Qoder CN`、Qoder 为 `Qoder`，而非 `Electron`）。
+- 客户端已打开但未开 CDP 端口时：界面会在退出前弹出模态确认框，用户确认后 `auto_checkin_relaunch_running` 才会退出该客户端（SIGTERM，6 秒内未退出则对残留进程 SIGKILL），再带调试端口重启签到；默认结束后由恢复守卫清理临时实例并以正常方式（不带调试端口）重新打开，恢复守卫在异常路径（就绪超时、连接失败、策略异常）也会先清理临时实例再重开，重开后会轮询确认客户端进程真的出现，失败时最多重试 3 次并发送系统通知提醒手动打开。期间客户端会短暂关闭，如有未保存内容请选择「跳过这些应用」、关闭该选项（`auto_checkin_relaunch_running: false`）或先手动保存。若开启 `auto_checkin_keep_cdp: true`，则保留带调试端口的实例继续运行（只退出一次），但 `127.0.0.1` 上的 CDP WebSocket 会持续允许本机进程执行页面 JS、读取会话与令牌（`--remote-allow-origins` 仅防浏览器跨源，不防本机进程），请仅在可信环境开启；手动关闭该客户端后端口随之消失。CLI 需显式加 `--relaunch-running` 才允许退出重启；否则直接跳过（不写失败记录）并提示漏签。
 - 启动客户端时 `--remote-allow-origins` 仅允许本地回环与 `devtools://devtools`，不再使用 `*`。
 - 等待页面桥接 / 活动 iframe 使用条件轮询替代固定 sleep；超时后仍继续执行主脚本以保留原有错误文案。
 - 签到失败不会影响其他应用，CLI 退出码仅在参数 / 配置错误时为 2，其余为 0（与原有行为一致）。

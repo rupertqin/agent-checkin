@@ -10,7 +10,9 @@ pub trait SystemOps: Send + Sync {
     fn app_exists(&self, app_path: &str) -> bool;
     fn is_running(&self, binary_path: &str) -> bool;
     fn launch_with_cdp(&self, app_path: &str, port: u16) -> Result<(), String>;
-    fn quit_by_port(&self, port: u16);
+    /// 清理按 CDP 端口定位的临时客户端进程：SIGTERM → 等待退出 → 超时 SIGKILL → 校验端口与进程已消失。
+    /// 返回是否已确认清理干净。
+    fn quit_by_port(&self, port: u16) -> bool;
     fn notify(&self, title: &str, message: &str);
     fn port_in_use(&self, port: u16) -> bool;
     fn free_port(&self) -> Option<u16>;
@@ -77,24 +79,52 @@ impl SystemOps for RealSystemOps {
             .any(|(_, command)| command.contains(binary_path))
     }
 
-    /// 清理本次临时拉起的应用：按 CDP 端口定位监听 PID 逐个发送 SIGTERM，
-    /// 等待端口释放；多 PID 场景逐行处理，避免把多行字符串传给 kill。
-    fn quit_by_port(&self, port: u16) {
-        let pids = lsof_listen_pids(port);
+    /// 清理本次临时拉起的应用：按 CDP 端口定位监听 PID 逐个发送 SIGTERM，等待进程退出，
+    /// 超时后对残留进程 SIGKILL，最后确认端口与进程均已消失。返回是否清理成功。
+    fn quit_by_port(&self, port: u16) -> bool {
+        let Some(mut pids) = lsof_listen_pids(port) else {
+            crate::log::warn(
+                "sys",
+                &format!("lsof 不可用，无法定位端口 {port} 上的临时客户端进程"),
+            );
+            return false;
+        };
         if pids.is_empty() {
-            return;
+            return true;
         }
         for pid in &pids {
             if let Err(e) = Command::new("kill").args(["-TERM", pid]).status() {
                 crate::log::warn("sys", &format!("向 PID {pid} 发送 SIGTERM 失败: {e}"));
             }
         }
-        for _ in 0..15 {
-            if lsof_listen_pids(port).is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(300));
+        if wait_until_pids_gone(&pids, Duration::from_secs(5))
+            && lsof_listen_pids(port).map_or(false, |p| p.is_empty())
+        {
+            return true;
         }
+        // 超时未退出：对仍存活的 PID 与端口上残留的监听进程强制结束。
+        let mut remaining: Vec<String> = pids.iter().filter(|pid| pid_alive(pid)).cloned().collect();
+        if let Some(current) = lsof_listen_pids(port) {
+            for pid in current {
+                if !remaining.contains(&pid) {
+                    remaining.push(pid);
+                }
+            }
+        }
+        crate::log::warn(
+            "sys",
+            &format!(
+                "临时客户端未在 5 秒内退出，强制结束残留进程（端口 {port}）: {}",
+                remaining.join(", ")
+            ),
+        );
+        for pid in &remaining {
+            let _ = Command::new("kill").args(["-KILL", pid]).status();
+        }
+        pids = remaining;
+        let gone = wait_until_pids_gone(&pids, Duration::from_secs(2));
+        let port_free = lsof_listen_pids(port).map_or(false, |p| p.is_empty());
+        gone && port_free
     }
 
     /// 发送 macOS 系统通知。
@@ -261,21 +291,55 @@ fn wait_until_stopped(binary_path: &str, timeout: Duration) -> bool {
     }
 }
 
-fn lsof_listen_pids(port: u16) -> Vec<String> {
+/// 列出监听指定端口的 PID。返回 `None` 表示探测本身失败（`lsof` 不可用或异常退出），
+/// 返回 `Some(空)` 表示端口上确实没有监听进程。
+fn lsof_listen_pids(port: u16) -> Option<Vec<String>> {
     let spec = format!("-iTCP:{port}");
-    let out = match Command::new("lsof")
+    let out = Command::new("lsof")
         .args(["-nP", "-t", &spec, "-sTCP:LISTEN"])
         .output()
-    {
-        Ok(o) => o,
-        Err(_) => return Vec::new(),
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect()
+        .ok()?;
+    // lsof：0 表示有匹配，1 表示无匹配（命令本身可用）；其他退出码视为探测失败。
+    if !out.status.success() && out.status.code() != Some(1) {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// 进程是否仍然存活（僵尸进程视为已退出，避免未被及时回收的僵尸导致误判清理失败）。
+fn pid_alive(pid: &str) -> bool {
+    match Command::new("ps").args(["-o", "stat=", "-p", pid]).output() {
+        Ok(o) if o.status.success() => {
+            let stat = String::from_utf8_lossy(&o.stdout);
+            let stat = stat.trim();
+            !stat.is_empty() && !stat.starts_with('Z')
+        }
+        _ => Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false),
+    }
+}
+
+fn wait_until_pids_gone(pids: &[String], timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if pids.iter().all(|pid| !pid_alive(pid)) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 #[cfg(test)]
@@ -301,5 +365,11 @@ mod tests {
             Some(("128", "/Applications/Qoder CN.app/Contents/MacOS/Qoder CN --arg"))
         );
         assert_eq!(split_pid_command(""), None);
+    }
+
+    #[test]
+    fn pid_alive_detects_current_and_missing_process() {
+        assert!(pid_alive(&std::process::id().to_string()));
+        assert!(!pid_alive("99999999"));
     }
 }

@@ -1003,10 +1003,10 @@ impl CheckinApp {
                                             reset = true;
                                         }
                                         // 未到该应用打卡时间时禁用单项签到，避免与「未到时间不执行/不退出」边界冲突。
-                                        let label = if fresh {
-                                            "重新签到"
-                                        } else if !due {
+                                        let label = if !due {
                                             "未到时间"
+                                        } else if fresh {
+                                            "重新签到"
                                         } else {
                                             "签到"
                                         };
@@ -1727,15 +1727,16 @@ fn status_badge_text(
     if !app.installed {
         return "未安装";
     }
+    // 未到该应用生效打卡时间：即使上一周期起点之后的记录仍算「本周期已完成」，
+    // 也不能显示「已签到」，否则会让人误以为今天已到点并完成签到。
+    if !due {
+        return "未到时间";
+    }
     if fresh {
         return match app.today.as_ref().map(|record| record.status.as_str()) {
             Some("already_claimed") => "今日已签",
             _ => "已签到",
         };
-    }
-    // 未到打卡时间：无论无记录、旧记录，还是 not_ready 记录，都不是「未签到/失败」。
-    if !due {
-        return "未到时间";
     }
     if in_cycle {
         // not_ready 是「当时未到时间」的记录；现在已到时间，应视为待签到而非失败。
@@ -2694,6 +2695,16 @@ mod tests {
         let due = now >= h * 60 + m;
         assert!(!due, "测试需要 qoder_cn 尚未到打卡时间");
         assert_eq!(status_badge_text(qoder, false, false, false, due), "未到时间");
+        // 即使上一周期起点之后的成功记录仍算「本周期已完成」（fresh=true），
+        // 未到今天的打卡时间也必须显示「未到时间」，不能显示「已签到」。
+        assert_eq!(
+            status_badge_text(qoder, false, true, true, due),
+            "未到时间"
+        );
+        assert_eq!(
+            status_badge_text(qoder, false, true, true, true),
+            "已签到"
+        );
         let text = detail_text(qoder, &app.scan_dirs, false, false, due, &app.auto);
         assert!(text.contains("未到打卡时间"), "text: {text}");
         assert!(!text.contains("尚未签到"), "text: {text}");

@@ -30,8 +30,14 @@ struct LaunchGuard<'a> {
 
 impl Drop for LaunchGuard<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.ops.quit_by_port(self.port);
+        if self.armed && !self.ops.quit_by_port(self.port) {
+            log::warn(
+                "sys",
+                &format!(
+                    "清理临时 CDP 实例失败（端口 {}），可能仍有客户端进程残留",
+                    self.port
+                ),
+            );
         }
     }
 }
@@ -41,6 +47,7 @@ impl Drop for LaunchGuard<'_> {
 /// 若保留带 CDP 的实例作为恢复后的客户端，则解除武装，避免重复打开。
 struct RestoreGuard<'a> {
     app_path: &'a str,
+    binary_path: &'a str,
     ops: &'a dyn SystemOps,
     armed: bool,
 }
@@ -50,12 +57,54 @@ impl Drop for RestoreGuard<'_> {
         if !self.armed {
             return;
         }
-        if let Err(e) = self.ops.open_app(self.app_path) {
-            log::warn(
-                "sys",
-                &format!("重新打开客户端失败 {}: {e}", self.app_path),
-            );
+        const ATTEMPTS: usize = 3;
+        for attempt in 1..=ATTEMPTS {
+            match self.ops.open_app(self.app_path) {
+                Ok(()) => {
+                    // `open` 成功只代表已发起启动，等待应用进程真正出现，避免把「已请求打开」误判为恢复成功。
+                    if wait_until_running(self.ops, self.binary_path, Duration::from_millis(2500)) {
+                        return;
+                    }
+                    log::warn(
+                        "sys",
+                        &format!(
+                            "重新打开客户端后未检测到进程（第 {attempt} 次）: {}",
+                            self.app_path
+                        ),
+                    );
+                }
+                Err(e) => log::warn(
+                    "sys",
+                    &format!(
+                        "重新打开客户端失败（第 {attempt} 次）{}: {e}",
+                        self.app_path
+                    ),
+                ),
+            }
+            if attempt < ATTEMPTS {
+                std::thread::sleep(Duration::from_millis(300));
+            }
         }
+        let message = format!(
+            "客户端原本处于打开状态，签到结束后自动恢复失败，请手动打开: {}",
+            self.app_path
+        );
+        log::warn("sys", &message);
+        self.ops.notify("agent-checkin", &message);
+    }
+}
+
+/// 轮询等待应用进程出现（用于校验 `open_app` 是否真的把客户端恢复起来）。
+fn wait_until_running(ops: &dyn SystemOps, binary_path: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ops.is_running(binary_path) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -246,9 +295,11 @@ fn run_checkin(
             None
         }
     };
-    let mut guard: Option<LaunchGuard> = None;
-    // 声明在 guard 之前：离开作用域时先由 guard 关闭带 CDP 的实例，再由 restore 重新打开客户端。
+    // 声明顺序：restore 在前、guard 在后。Rust 局部变量按声明逆序析构，因此提前返回或
+    // panic 展开时也会先由 guard 关闭带 CDP 的临时实例，再由 restore 重新打开客户端，
+    // 避免在临时实例仍占用单实例锁时重开导致恢复失败。
     let mut restore: Option<RestoreGuard> = None;
+    let mut guard: Option<LaunchGuard> = None;
 
     if ws_url.is_none() {
         if ops.is_running(&spec.binary_path) {
@@ -268,6 +319,7 @@ fn run_checkin(
             }
             restore = Some(RestoreGuard {
                 app_path: &spec.app_path,
+                binary_path: &spec.binary_path,
                 ops,
                 armed: true,
             });
@@ -429,10 +481,14 @@ mod tests {
                 return Err("boom".into());
             }
             self.launched.lock().unwrap().push(port);
+            // 新拉起的实例在运行中，覆盖此前 quit_running 的 stopped 标记。
+            self.stopped
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
-        fn quit_by_port(&self, port: u16) {
+        fn quit_by_port(&self, port: u16) -> bool {
             self.quit.lock().unwrap().push(port);
+            true
         }
         fn notify(&self, title: &str, message: &str) {
             self.notifications
@@ -460,6 +516,8 @@ mod tests {
         }
         fn open_app(&self, app_path: &str) -> Result<(), String> {
             self.reopened.lock().unwrap().push(app_path.to_string());
+            self.stopped
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
     }
@@ -1140,5 +1198,209 @@ mod tests {
 
         let none = run_all(&entries, false, Some("missing"), &ops, &backend, &state, &timeouts);
         assert!(none.is_empty());
+    }
+
+    struct PanicStrategy;
+
+    impl CheckinStrategy for PanicStrategy {
+        fn checkin(&self, _ctx: &mut CheckinContext) -> CheckinOutcome {
+            panic!("策略内部 panic（测试用）");
+        }
+    }
+
+    /// 记录调用顺序并模拟单实例锁行为的系统适配器：已有实例在运行时 `open_app` 只会激活
+    /// 现有实例，不会新起进程（与 Electron 单实例锁行为一致）。
+    struct StateOps {
+        running: std::sync::atomic::AtomicBool,
+        open_failures: std::sync::atomic::AtomicUsize,
+        log: Mutex<Vec<&'static str>>,
+        notifications: Mutex<Vec<String>>,
+    }
+
+    impl StateOps {
+        fn new(running: bool) -> Self {
+            Self {
+                running: std::sync::atomic::AtomicBool::new(running),
+                open_failures: std::sync::atomic::AtomicUsize::new(0),
+                log: Mutex::new(Vec::new()),
+                notifications: Mutex::new(Vec::new()),
+            }
+        }
+        fn is_up(&self) -> bool {
+            self.running.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn take_log(&self) -> Vec<&'static str> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    impl SystemOps for StateOps {
+        fn app_exists(&self, _app_path: &str) -> bool {
+            true
+        }
+        fn is_running(&self, _binary_path: &str) -> bool {
+            self.is_up()
+        }
+        fn launch_with_cdp(&self, _app_path: &str, _port: u16) -> Result<(), String> {
+            self.log.lock().unwrap().push("launch_with_cdp");
+            self.running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn quit_by_port(&self, _port: u16) -> bool {
+            self.log.lock().unwrap().push("quit_by_port");
+            self.running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        fn notify(&self, _title: &str, message: &str) {
+            self.notifications.lock().unwrap().push(message.to_string());
+        }
+        fn port_in_use(&self, _port: u16) -> bool {
+            false
+        }
+        fn free_port(&self) -> Option<u16> {
+            Some(0)
+        }
+        fn quit_running(&self, _binary_path: &str) -> bool {
+            self.log.lock().unwrap().push("quit_running");
+            self.running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+        fn open_app(&self, _app_path: &str) -> Result<(), String> {
+            self.log.lock().unwrap().push("open_app");
+            let remaining = self.open_failures.load(std::sync::atomic::Ordering::SeqCst);
+            if remaining > 0 {
+                self.open_failures
+                    .store(remaining - 1, std::sync::atomic::Ordering::SeqCst);
+                return Err("boom".into());
+            }
+            // 单实例锁：已有实例（带 CDP 的临时实例）仍在运行时不会新起进程。
+            if !self.is_up() {
+                self.running
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    fn run_originally_open(
+        backend: &MockBackend,
+        strategy: Option<Box<dyn CheckinStrategy>>,
+        ops: &StateOps,
+    ) -> AppRunResult {
+        let mut e = entry("trae_cn", CheckinOutcome::claimed(1, PointsUnit::Credits));
+        if let Some(s) = strategy {
+            e.strategy = s;
+        }
+        let state = MockState::new(&[]);
+        let mut results = run_all_with(
+            std::slice::from_ref(&e),
+            false,
+            None,
+            ops,
+            backend,
+            &state,
+            &fast_timeouts(),
+            Some(&auto_config(true)),
+            true,
+            &|_| {},
+        );
+        results.remove(0)
+    }
+
+    #[test]
+    fn relaunch_wait_timeout_cleans_up_before_restoring_and_ends_open() {
+        let ops = StateOps::new(true);
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: None,
+            connect_fails: false,
+        };
+        let result = run_originally_open(&backend, None, &ops);
+        assert_eq!(present::render(&result.outcome), "CDP 端口 19000 就绪超时");
+        // 必须先在临时实例存活时完成清理，再重新打开客户端（否则单实例锁会导致重开失败）。
+        assert_eq!(
+            ops.take_log(),
+            vec!["quit_running", "launch_with_cdp", "quit_by_port", "open_app"]
+        );
+        assert!(ops.is_up(), "原本已打开的应用在异常路径后必须保持打开");
+    }
+
+    #[test]
+    fn relaunch_connect_failure_cleans_up_before_restoring_and_ends_open() {
+        let ops = StateOps::new(true);
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: true,
+        };
+        let result = run_originally_open(&backend, None, &ops);
+        assert_eq!(present::render(&result.outcome), "CDP WebSocket 连接失败");
+        assert_eq!(
+            ops.take_log(),
+            vec!["quit_running", "launch_with_cdp", "quit_by_port", "open_app"]
+        );
+        assert!(ops.is_up());
+    }
+
+    #[test]
+    fn relaunch_strategy_panic_cleans_up_before_restoring_and_ends_open() {
+        let ops = StateOps::new(true);
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let result = run_originally_open(&backend, Some(Box::new(PanicStrategy)), &ops);
+        assert_eq!(present::render(&result.outcome), "执行异常");
+        assert_eq!(
+            ops.take_log(),
+            vec!["quit_running", "launch_with_cdp", "quit_by_port", "open_app"]
+        );
+        assert!(ops.is_up());
+    }
+
+    #[test]
+    fn relaunch_restore_retries_after_transient_open_failure() {
+        let ops = StateOps::new(true);
+        ops.open_failures
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let result = run_originally_open(&backend, None, &ops);
+        assert!(matches!(result.outcome.kind, OutcomeKind::Claimed));
+        assert_eq!(
+            ops.take_log(),
+            vec![
+                "quit_running",
+                "launch_with_cdp",
+                "quit_by_port",
+                "open_app",
+                "open_app"
+            ]
+        );
+        assert!(ops.is_up());
+        assert!(ops.notifications.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn relaunch_restore_failure_notifies_user() {
+        let ops = StateOps::new(true);
+        ops.open_failures
+            .store(10, std::sync::atomic::Ordering::SeqCst);
+        let backend = MockBackend {
+            initial_target: None,
+            wait_target: Some("ws://127.0.0.1:19000/devtools/page/1".into()),
+            connect_fails: false,
+        };
+        let _ = run_originally_open(&backend, None, &ops);
+        let notes = ops.notifications.lock().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("自动恢复失败"), "note: {}", notes[0]);
     }
 }
