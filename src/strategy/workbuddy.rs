@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{poll_until, CheckinContext, CheckinStrategy};
+use super::{poll_until, workbuddy_travel, CheckinContext, CheckinStrategy};
 use crate::model::{AppSpec, CheckinOutcome, OutcomeKind, PointsUnit};
 
 const JS: &str = include_str!("../js/workbuddy.js");
@@ -60,13 +60,20 @@ impl CheckinStrategy for WorkbuddyStrategy {
             matches!(ctx.client.evaluate(READY_JS), Ok(Some(v)) if v.as_bool() == Some(true))
         });
 
-        match ctx.client.evaluate(JS) {
+        let outcome = match ctx.client.evaluate(JS) {
             Ok(Some(v)) => parse_result(&v),
             Ok(None) => CheckinOutcome::failed("CDP 执行异常"),
             Err(e) => {
                 crate::log::warn("workbuddy", &format!("CDP 执行异常: {e}"));
                 CheckinOutcome::failed("CDP 执行异常")
             }
+        };
+        // 每日打卡时顺带处理猫猫旅行：先领回已到站积分，再派出新的一趟；
+        // 旅行接口异常只记日志、不影响签到成功状态。
+        if outcome.ok() {
+            workbuddy_travel::run_and_attach(ctx, outcome)
+        } else {
+            outcome
         }
     }
 }
@@ -99,6 +106,7 @@ fn parse_result(v: &Value) -> CheckinOutcome {
         streak_days: Some(streak),
         remaining: Some(remaining),
         unit: Some(PointsUnit::Points),
+        extra: None,
     }
 }
 
@@ -127,6 +135,7 @@ mod tests {
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
             now_minutes: 10 * 60 + 5,
+            ops: None,
         };
         WorkbuddyStrategy.checkin(&mut ctx)
     }
@@ -159,6 +168,7 @@ mod tests {
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
             now_minutes: 10 * 60 + 5,
+            ops: None,
         };
         let outcome = WorkbuddyStrategy.checkin(&mut ctx);
         assert_eq!(present::render(&outcome), "未检测到 __wbInvoke 桥");
@@ -186,6 +196,7 @@ mod tests {
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
             now_minutes: 10 * 60 + 5,
+            ops: None,
         };
         let outcome = WorkbuddyStrategy.checkin(&mut ctx);
         assert_eq!(present::render(&outcome), "CDP 执行异常");

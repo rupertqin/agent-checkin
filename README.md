@@ -67,7 +67,8 @@ src/
   present.rs           文案渲染
   strategy/
     mod.rs             CheckinStrategy trait、轮询辅助
-    workbuddy.rs       WorkBuddy 国内 / 国际
+    workbuddy.rs       WorkBuddy 国内 / 国际（每日签到 + 猫猫旅行）
+    workbuddy_travel.rs  猫猫旅行：领回已到站积分并派出新一趟
     trae_cn.rs         TRAE CN
     qoder.rs           Qoder 国内 / 国际
   js/                  注入页面的 JS 脚本（include_str! 编译进二进制）
@@ -228,6 +229,8 @@ cargo test
 
 默认输出到 stdout，格式：`[agent-checkin] HH:MM:SS LEVEL [模块] (+耗时ms) 消息`。错误与警告输出到 stderr。
 
+同时会持久化到状态目录下的 `checkin.log`（超过 512 KiB 自动轮转为 `checkin.log.1`），双击 `.app` 启动时也能查看；界面进程启动（含 pid 与可执行文件）与事件循环结束都会记入日志，可用于判断「应用是否真的重启过」。Qoder 领取失败时还会把活动 iframe 文案与按钮清单写入警告日志。
+
 环境变量 `AGENT_CHECKIN_LOG=error|warn|info|debug` 调整级别，默认 `info`。
 
 ## 自动打卡
@@ -241,7 +244,18 @@ cargo test
 
 只有时间戳不早于当前周期起点的成功记录才算「本周期已完成」。因此，在签到时刻之前产生的记录（例如 08:30 手动签到，workbuddy 自动打卡时间为 10:05），过了该时刻后不再算已完成——此时再次打开应用（或应用常驻运行到点）会重新进行打卡。CLI 与界面执行签到时的缓存判定（未带 `--force`）同样按各应用的当前周期进行：本周期内已签的应用跳过，周期起点之前的记录重新签到；`--force` 始终忽略缓存。
 
-自动打卡不会早于应用设定的时间触发（即使开启启动补签）：到点后若当前周期未完成才会自动执行；周期内已全部完成时不会重复自动触发。Qoder 的每日积分活动 10:00 才开放：10:00 前若执行签到且 `hasClaimableCampaign` 为 `false`，结果为独立状态 `未到领取时间（10:00 后开放）`（`status: not_ready`），不会误显示为「今日已签」，也不会被写入成功记录；到 10:00 后自动/手动打卡会正常领取。客户端通常 10:00 后才开放当日打卡，建议将全局或各应用时间设为 10:00 或更晚。
+自动打卡不会早于应用设定的时间触发（即使开启启动补签）：到点后若当前周期未完成才会自动执行；周期内已全部完成时不会重复自动触发。Qoder 的每日积分活动 10:00 才开放：10:00 前若执行签到且 `hasClaimableCampaign` 为 `false`，结果为独立状态 `未到领取时间（10:00 后开放）`（`status: not_ready`），不会误显示为「今日已签」，也不会被写入成功记录；到 10:00 后自动/手动打卡会正常领取。Qoder 领取通过 CDP 在活动页执行 DOM 脚本查找并点击领取按钮（不依赖屏幕坐标或窗口宽度）：打开脚本注入 `campaignPopupUrl`，活动页可以是同进程 iframe、独立进程 iframe（OOPIF）或独立 page 弹窗窗口，按同源优先选择；点击脚本兼容 `button` / `[role="button"]` / `a` / `input[type="button"]` / `class` 含 `btn`、`button` 的元素与 Shadow DOM，精确文案优先并兼容「立即领取 100 积分 / 领取奖励 / 签到领取 / Claim …」等变体，排除禁用与「已领取」按钮。10:00 后**仅当活动页文本明确出现「已领取 / Claimed」才认定为今日已签**；`hasClaimableCampaign: false` 不再直接写成绿色「今日已签」，若找不到按钮会在 `checkin.log` 中记录活动 URL、页面文本、按钮清单与候选目标以便排查。客户端通常 10:00 后才开放当日打卡，建议将全局或各应用时间设为 10:00 或更晚。
+
+### WorkBuddy 猫猫旅行（每日时间差）
+
+WorkBuddy 的每日打卡同时处理成长计划「派猫猫（Buddy）去旅行」，采用 **每天一次、隔天收分** 的时间差策略：
+
+- 每日签到成功后，通过已登录客户端的 `__wbInvoke('auth:getToken')` 在内存中取得登录态（不落盘、不回显），调用官方接口 `https://www.workbuddy.cn`：
+  1. `GET /activity/growth/buddy/travel/status`（失败时回退 `GET /v2/activity/growth/buddy/info`）查询旅行状态；
+  2. 若上一趟已到站（`state=arrived` / `claim_status=unclaimed`），`POST /activity/growth/buddy/travel/claim` 领回 5–10 积分；
+  3. 若当前非旅行中且未达每日派遣上限，`POST /activity/growth/buddy/travel/depart`（`{"location_id":1}`）派出新一趟，约 1–4 小时后到站，下一次打卡时再领。
+- 领奖与派发摘要（如 `猫猫旅行领回 +7 积分；已派猫猫旅行`）追加到签到文案并写入历史；旅行接口异常只记 `checkin.log` 调试日志，**不影响签到成功状态**。
+- 仅调用状态/领取/派发三个官方只读或活动接口，不碰兑换、抽奖与支付；请求域名限制为 `www.workbuddy.cn`，token 通过 `curl --config -` 的 stdin 传入而非命令行参数。首次使用需先在客户端手动派过一次猫猫以激活 Buddy；达到每日派遣上限时只领不派属正常现象。
 
 有两种自动打卡方式，可按需同时使用：
 
@@ -263,7 +277,7 @@ cargo test
 ## 行为与安全说明
 
 - 所有 CDP 读写、连接、HTTP 探测均有超时上限；单次运行有全局超时（默认 180s）。
-- 本次临时拉起的客户端由 RAII 守卫保证退出时清理，按端口定位全部监听 PID 逐个发送 SIGTERM。
+- 本次临时拉起的客户端由 RAII 守卫保证退出时清理，按端口定位全部监听 PID 逐个发送 SIGTERM。进程探测优先使用 `pgrep -fl`（回退 `ps`），带 CDP 启动时使用 `open -nga` 强制新实例，避免目标应用的常驻守护进程或单实例锁吞掉 `--remote-debugging-port` 参数；可执行文件路径按 `Info.plist` 的 `CFBundleExecutable` 解析（如 Qoder CN 为 `Qoder CN`、Qoder 为 `Qoder`，而非 `Electron`）。
 - 客户端已打开但未开 CDP 端口时：界面会在退出前弹出模态确认框，用户确认后 `auto_checkin_relaunch_running` 才会退出该客户端（SIGTERM，6 秒内未退出则对残留进程 SIGKILL），再带调试端口重启签到；默认结束后由恢复守卫清理临时实例并以正常方式（不带调试端口）重新打开，期间客户端会短暂关闭，如有未保存内容请选择「跳过这些应用」、关闭该选项（`auto_checkin_relaunch_running: false`）或先手动保存。若开启 `auto_checkin_keep_cdp: true`，则保留带调试端口的实例继续运行（只退出一次），但 `127.0.0.1` 上的 CDP WebSocket 会持续允许本机进程执行页面 JS、读取会话与令牌（`--remote-allow-origins` 仅防浏览器跨源，不防本机进程），请仅在可信环境开启；手动关闭该客户端后端口随之消失。CLI 需显式加 `--relaunch-running` 才允许退出重启；否则直接跳过（不写失败记录）并提示漏签。
 - 启动客户端时 `--remote-allow-origins` 仅允许本地回环与 `devtools://devtools`，不再使用 `*`。
 - 等待页面桥接 / 活动 iframe 使用条件轮询替代固定 sleep；超时后仍继续执行主脚本以保留原有错误文案。

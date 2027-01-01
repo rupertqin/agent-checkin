@@ -77,6 +77,7 @@ impl Service {
             timeouts.max_concurrency = n;
         }
         let state_dir = resolve_state_dir(state_dir, cfg.state_dir.as_deref());
+        crate::log::set_log_dir(&state_dir);
         // 状态目录中的界面设置覆盖配置文件中的自动打卡选项。
         if let Some(auto) = config::load_ui_settings(&state_dir) {
             cfg.auto_checkin = auto;
@@ -84,6 +85,15 @@ impl Service {
         crate::log::debug("service", &format!("状态目录: {}", state_dir.display()));
         let paths = AppPathsStore::new(&state_dir);
         let (entries, scan_dirs) = build_resolved_entries(&cfg, &paths);
+        for entry in &entries {
+            crate::log::debug(
+                "service",
+                &format!(
+                    "[{}] app={} binary={}",
+                    entry.spec.key, entry.spec.app_path, entry.spec.binary_path
+                ),
+            );
+        }
         Ok(Service {
             entries,
             timeouts,

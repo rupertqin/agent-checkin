@@ -48,7 +48,11 @@ pub trait CdpClient {
     fn isolated_context(&mut self, frame_id: &str, world_name: &str) -> Result<Option<u64>, CdpError>;
     /// 列出独立进程 iframe（OOPIF）目标：(target_id, url)。
     fn iframe_targets(&mut self) -> Result<Vec<(String, String)>, CdpError>;
-    /// 在独立进程 iframe 目标中执行表达式。
+    /// 列出顶层 page 目标（例如活动弹窗独立窗口）：(target_id, url)。
+    fn page_targets(&mut self) -> Result<Vec<(String, String)>, CdpError> {
+        Ok(Vec::new())
+    }
+    /// 在独立进程 iframe 或顶层 page 目标中执行表达式。
     fn evaluate_in_target(&mut self, target_id: &str, expr: &str) -> Result<Option<Value>, CdpError>;
 }
 
@@ -434,6 +438,32 @@ impl CdpClient for WsCdpClient {
         if let Some(arr) = r.get("targetInfos").and_then(Value::as_array) {
             for t in arr {
                 if t.get("type").and_then(Value::as_str) != Some("iframe") {
+                    continue;
+                }
+                let id = t
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let url = t
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !id.is_empty() {
+                    out.push((id, url));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn page_targets(&mut self) -> Result<Vec<(String, String)>, CdpError> {
+        let r = self.call("Target.getTargets", json!({}))?;
+        let mut out = Vec::new();
+        if let Some(arr) = r.get("targetInfos").and_then(Value::as_array) {
+            for t in arr {
+                if t.get("type").and_then(Value::as_str) != Some("page") {
                     continue;
                 }
                 let id = t

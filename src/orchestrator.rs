@@ -323,6 +323,7 @@ fn run_checkin(
             timeouts,
             deadline: run_deadline,
             now_minutes: timeutil::local_minutes(),
+            ops: Some(ops),
         };
         if remaining().is_zero() {
             CheckinOutcome::failed("执行超时")
@@ -1122,6 +1123,7 @@ mod tests {
                         streak_days: None,
                         remaining: None,
                         unit: Some(PointsUnit::Credits),
+                        extra: None,
                     },
                 )
             })

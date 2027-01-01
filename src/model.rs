@@ -28,6 +28,8 @@ pub struct CheckinOutcome {
     pub streak_days: Option<i64>,
     pub remaining: Option<String>,
     pub unit: Option<PointsUnit>,
+    /// 附加说明（如 WorkBuddy 猫猫旅行领奖/派发结果），渲染时追加到文案末尾。
+    pub extra: Option<String>,
 }
 
 impl CheckinOutcome {
@@ -38,6 +40,7 @@ impl CheckinOutcome {
             streak_days: None,
             remaining: None,
             unit: Some(unit),
+            extra: None,
         }
     }
 
@@ -48,6 +51,7 @@ impl CheckinOutcome {
             streak_days: None,
             remaining: None,
             unit: Some(unit),
+            extra: None,
         }
     }
 
@@ -60,6 +64,7 @@ impl CheckinOutcome {
             streak_days: None,
             remaining: None,
             unit: None,
+            extra: None,
         }
     }
 
@@ -74,6 +79,7 @@ impl CheckinOutcome {
             streak_days: None,
             remaining: None,
             unit: None,
+            extra: None,
         }
     }
 
@@ -86,12 +92,21 @@ impl CheckinOutcome {
             streak_days: None,
             remaining: None,
             unit: None,
+            extra: None,
         }
     }
 
     pub fn with_progress(mut self, remaining: Option<String>, streak_days: Option<i64>) -> Self {
         self.remaining = remaining;
         self.streak_days = streak_days;
+        self
+    }
+
+    pub fn with_extra(mut self, extra: impl Into<String>) -> Self {
+        let extra = extra.into();
+        if !extra.is_empty() {
+            self.extra = Some(extra);
+        }
         self
     }
 

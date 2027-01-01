@@ -1,7 +1,16 @@
 (async () => {
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    // 活动 URL 由策略注入；若已存在同源活动 iframe 则复用，避免把其他第三方 iframe 当成签到页。
+    const campaignHost = (() => {
+        try { return new URL(window.__ACH_CAMPAIGN_URL__ || '').host; } catch { return ''; }
+    })();
     const hasExternalIframe = () =>
-        Array.from(document.querySelectorAll('iframe')).some((f) => /^https?:/i.test(f.src || ''));
+        Array.from(document.querySelectorAll('iframe')).some((f) => {
+            try {
+                const u = new URL(f.src || '', location.href);
+                return /^https?:$/i.test(u.protocol) && (!campaignHost || u.host === campaignHost);
+            } catch { return false; }
+        });
     if (hasExternalIframe()) return 'opened';
 
     const fire = (el) => {

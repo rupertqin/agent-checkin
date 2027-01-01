@@ -3,12 +3,14 @@
 pub mod qoder;
 pub mod trae_cn;
 pub mod workbuddy;
+pub mod workbuddy_travel;
 
 use std::time::{Duration, Instant};
 
 use crate::cdp::CdpClient;
 use crate::config::Timeouts;
 use crate::model::CheckinOutcome;
+use crate::sys::SystemOps;
 
 pub trait CheckinStrategy: Send + Sync {
     fn checkin(&self, ctx: &mut CheckinContext) -> CheckinOutcome;
@@ -20,6 +22,8 @@ pub struct CheckinContext<'a> {
     pub deadline: Instant,
     /// 当前本地时刻（分钟数，0..1440），供策略区分「未到开放时间」与「今日已签」。
     pub now_minutes: u32,
+    /// 系统操作能力（可选），供策略调用本机受限的官方 HTTPS 接口。
+    pub ops: Option<&'a dyn SystemOps>,
 }
 
 impl<'a> CheckinContext<'a> {
@@ -61,6 +65,7 @@ pub(crate) struct MockCdpClient {
     pub handler: Box<dyn FnMut(&str, Option<u64>) -> Result<Option<serde_json::Value>, crate::cdp::CdpError>>,
     pub frames: Vec<(String, String)>,
     pub targets: Vec<(String, String)>,
+    pub pages: Vec<(String, String)>,
     pub isolated: Option<u64>,
 }
 
@@ -74,6 +79,7 @@ impl MockCdpClient {
             handler: Box::new(handler),
             frames: Vec::new(),
             targets: Vec::new(),
+            pages: Vec::new(),
             isolated: Some(1),
         }
     }
@@ -107,6 +113,10 @@ impl CdpClient for MockCdpClient {
 
     fn iframe_targets(&mut self) -> Result<Vec<(String, String)>, crate::cdp::CdpError> {
         Ok(self.targets.clone())
+    }
+
+    fn page_targets(&mut self) -> Result<Vec<(String, String)>, crate::cdp::CdpError> {
+        Ok(self.pages.clone())
     }
 
     fn evaluate_in_target(

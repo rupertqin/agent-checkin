@@ -3,13 +3,17 @@
 use crate::model::{CheckinOutcome, OutcomeKind, PointsUnit};
 
 pub fn render(outcome: &CheckinOutcome) -> String {
-    match &outcome.kind {
+    let mut text = match &outcome.kind {
         OutcomeKind::Failed { message } => message.clone(),
         OutcomeKind::Claimed => format!("签到成功{}", detail(outcome)),
         OutcomeKind::AlreadyClaimed { note: Some(note) } => format!("今日已签（{note}）"),
         OutcomeKind::AlreadyClaimed { note: None } => format!("今日已签{}", detail(outcome)),
         OutcomeKind::NotReady { reason } => format!("未到领取时间（{reason}）"),
+    };
+    if let Some(extra) = outcome.extra.as_deref().filter(|s| !s.is_empty()) {
+        text.push_str(&format!(" | {extra}"));
     }
+    text
 }
 
 fn detail(outcome: &CheckinOutcome) -> String {

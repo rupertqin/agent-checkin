@@ -61,7 +61,7 @@ ui/
 - **唯一入口**：UI 只调用 `agent_checkin::service::Service`（`open` / `apps` / `run` / `set_app_path` / `reset_app_path` / `rescan` / `set_auto_checkin`）以及公开的数据结构与文案渲染；不直接读写 `checkin_history.json` / `app_paths.json` / `ui_settings.json`，不直接调用 `cdp` / `sys`。
 - **与 CLI 行为一致**：配置加载优先级、状态目录解析、缓存（按当前打卡周期判定）与 `--force` 语义、并发数、全局超时、RAII 进程清理均复用主流程；`--config` / `--state-dir` / `--max-concurrency` 与 CLI 含义相同。UI 不发送系统通知，结果直接显示在界面中。
 - **后台执行**：点击签到后在工作线程中调用 `Service::run`，主项目通过回调在每个应用完成时上报结果，UI 用 `mpsc + Waker` 唤醒界面逐项刷新；界面保持可交互，窗口空闲时不重绘。
-- **安全退出**：签到进行中拒绝关闭主窗口（`close_requested` 返回 `false`），确保后台任务结束、主项目的 `LaunchGuard` 完成临时客户端清理；空闲时关闭主窗口只关闭窗口，应用常驻状态栏不退出，任务结束后可正常关闭窗口；仅状态项菜单「退出」或 `⌘Q` 退出进程。
+- **安全退出**：签到进行中拒绝关闭主窗口（`close_requested` 返回 `false`），确保后台任务结束、主项目的 `LaunchGuard` 完成临时客户端清理；空闲时关闭主窗口只关闭窗口，应用常驻状态栏不退出，任务结束后可正常关闭窗口；仅状态项菜单「退出」或 `⌘Q` 退出进程。进程启动（pid、可执行文件）与事件循环结束会写入状态目录 `checkin.log`，可据此区分「进程重启」与「窗口重开」。
 - **扩展应用**：新增客户端只需在主项目 `registry` 登记，UI 自动从 `Service::apps()` 获取列表与状态，无需改动 UI 代码。
 - **系统菜单栏**：CPUI 0.4.3 只提供窗口内菜单栏，没有原生 macOS 菜单 API。`macos_menu.rs` 复用 CPUI 已引入的 `objc2 0.6`（`ui/Cargo.toml` 仅在 macOS 目标下声明）直接调用 AppKit，左右两侧都在系统菜单栏上：
   - **左侧应用菜单**（`NSApplication.mainMenu`）：构造 `NSMenu` 并设为 `mainMenu`；菜单项 target 为自定义 `AcMenuTarget` 对象，`handleMenu:` 读取 `tag` 转成 `MenuCommand` 入队并调用 `cpui::Waker::wake()`，随后 `App::update` 在主线程执行打开设置/关于窗口、全部签到、刷新、重扫、切换勾选项或退出。菜单状态（运行中禁用、勾选、自动打卡时间）变化时由界面重建菜单；AppKit 调用只在主线程执行。

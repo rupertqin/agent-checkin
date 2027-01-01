@@ -92,6 +92,16 @@ pub fn print_help() {
 
 fn main() {
     agent_checkin::log::init();
+    agent_checkin::log::info(
+        "ui",
+        &format!(
+            "界面进程启动 pid={} exe={}",
+            std::process::id(),
+            std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        ),
+    );
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(&raw) {
         Ok(a) => a,
@@ -131,9 +141,11 @@ fn main() {
     // 菜单栏为 macOS 系统菜单（NSApplication.mainMenu）+ 右侧状态项，快捷键由系统菜单项自带。
     let options = main_options();
     if let Err(e) = cpui::run(options, app) {
+        agent_checkin::log::error("ui", &format!("界面运行失败: {e}"));
         eprintln!("界面运行失败：{e}");
         std::process::exit(1);
     }
+    agent_checkin::log::info("ui", "界面事件循环正常结束");
 }
 
 #[cfg(test)]

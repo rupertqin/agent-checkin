@@ -73,6 +73,7 @@ fn parse_result(v: &Value) -> CheckinOutcome {
         streak_days: None,
         remaining: None,
         unit: Some(PointsUnit::Credits),
+        extra: None,
     }
 }
 
@@ -98,6 +99,7 @@ mod tests {
             timeouts: &timeouts,
             deadline: Instant::now() + std::time::Duration::from_secs(5),
             now_minutes: 10 * 60 + 5,
+            ops: None,
         };
         TraeCnStrategy.checkin(&mut ctx)
     }
